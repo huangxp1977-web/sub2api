@@ -381,6 +381,11 @@ func configuredUpstreamModelsForCapabilitySync(account *Account) []string {
 	if account == nil {
 		return nil
 	}
+	// Antigravity OAuth 账号的所有可用模型及其能力元数据均由 FetchAvailableModelsFromURL 直接返回，
+	// 无需将映射表中的历史/裸名目标并入 capabilityIDs（避免触发 upstream_model_metadata_partial 虚假警告）。
+	if account.Platform == PlatformAntigravity && account.Type != AccountTypeAPIKey {
+		return nil
+	}
 	models := make([]string, 0)
 	for requestedModel, mappedModel := range account.GetModelMapping() {
 		// Antigravity 运行时补齐的默认透传不是管理员配置的目标，上游目录未列出时不应拉低能力同步完整度。
@@ -1386,14 +1391,57 @@ func (s *AccountTestService) fetchAntigravityOAuthUpstreamModels(ctx context.Con
 	}
 
 	models := make([]string, 0, len(modelsResp.Models))
-	for modelID := range modelsResp.Models {
-		models = append(models, strings.TrimSpace(modelID))
+	filteredRawModels := make(map[string]any, len(modelsResp.Models))
+	var rawModelsMap map[string]any
+	if raw != nil {
+		rawModelsMap, _ = raw["models"].(map[string]any)
 	}
-	body, err := json.Marshal(raw)
+	for modelID, modelInfo := range modelsResp.Models {
+		trimmedID := strings.TrimSpace(modelID)
+		if !isUsableAntigravityUpstreamModel(trimmedID, modelInfo) {
+			continue
+		}
+		models = append(models, trimmedID)
+		if rawModelsMap != nil {
+			if rawEntry, ok := rawModelsMap[modelID]; ok {
+				filteredRawModels[trimmedID] = rawEntry
+			}
+		}
+	}
+	if len(models) == 0 {
+		return nil, nil, newUpstreamModelSyncUpstreamError("Upstream returned no supported models", nil)
+	}
+	filteredRaw := map[string]any{
+		"models": filteredRawModels,
+	}
+	if raw != nil {
+		if dep, ok := raw["deprecatedModelIds"]; ok {
+			filteredRaw["deprecatedModelIds"] = dep
+		}
+	}
+	body, err := json.Marshal(filteredRaw)
 	if err != nil {
 		return nil, nil, newUpstreamModelSyncUpstreamError("Failed to read Antigravity model metadata", err)
 	}
 	return dedupeAndSortModelIDs(models), body, nil
+}
+
+// isUsableAntigravityUpstreamModel 过滤 Antigravity 上游返回但不可用的内部占位或禁用模型
+// （如 chat_*、tab_* 内部测试条目、*-disabled 禁用变体、或缺失配额对象的死条目）。
+func isUsableAntigravityUpstreamModel(modelID string, info antigravity.ModelInfo) bool {
+	lower := strings.ToLower(strings.TrimSpace(modelID))
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "chat_") ||
+		strings.HasPrefix(lower, "tab_") ||
+		strings.HasSuffix(lower, "-disabled") {
+		return false
+	}
+	if info.QuotaInfo == nil {
+		return false
+	}
+	return true
 }
 
 func (s *AccountTestService) doUpstreamModelsRequest(req *http.Request, proxyURL string, account *Account) (*http.Response, error) {

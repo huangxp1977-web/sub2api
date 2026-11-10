@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1241,4 +1242,15 @@ func TestMatchModelsDevProviderOfficialHostsWithoutAPI(t *testing.T) {
 		Reasoning: new(bool), InputModalities: []string{"text"}, ContextWindow: 1050000,
 	}}
 	require.False(t, upstreamCatalogNeedsRegistry(capabilitySyncModelIDs([]string{"gpt-6-astra", "gpt-image-2"}), metadata))
+}
+
+func TestIsUsableAntigravityUpstreamModel(t *testing.T) {
+	quota := &antigravity.ModelQuotaInfo{RemainingFraction: 1.0}
+	require.True(t, isUsableAntigravityUpstreamModel("claude-opus-5-5-high", antigravity.ModelInfo{QuotaInfo: quota}))
+	require.True(t, isUsableAntigravityUpstreamModel("gemini-3.8-flash-high", antigravity.ModelInfo{QuotaInfo: quota}))
+	require.False(t, isUsableAntigravityUpstreamModel("chat_20706", antigravity.ModelInfo{QuotaInfo: quota}))
+	require.False(t, isUsableAntigravityUpstreamModel("tab_flash_lite_preview", antigravity.ModelInfo{QuotaInfo: quota}))
+	require.False(t, isUsableAntigravityUpstreamModel("gemini-4-argon-disabled", antigravity.ModelInfo{QuotaInfo: nil}))
+	require.False(t, isUsableAntigravityUpstreamModel("gemini-4-argon-disabled", antigravity.ModelInfo{QuotaInfo: quota}))
+	require.False(t, isUsableAntigravityUpstreamModel("gemini-3.8-flash-high", antigravity.ModelInfo{QuotaInfo: nil}))
 }

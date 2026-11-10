@@ -5119,6 +5119,21 @@ const syncAntigravityUpstreamModels = async () => {
       return
     }
 
+    const upstreamSet = new Set(upstreamModels)
+    const tierSuffixes = ['high', 'medium', 'low', 'tiered', 'thinking']
+    const isTargetUsable = (target: string): boolean => {
+      const trimmed = target.trim()
+      if (!trimmed) return false
+      if (upstreamSet.has(trimmed)) return true
+      return tierSuffixes.some((suffix) => upstreamSet.has(`${trimmed}-${suffix}`))
+    }
+
+    const beforeCount = antigravityModelMappings.value.length
+    antigravityModelMappings.value = antigravityModelMappings.value.filter((mapping) =>
+      isTargetUsable(mapping.to)
+    )
+    const removedCount = beforeCount - antigravityModelMappings.value.length
+
     let addedCount = 0
     for (const model of upstreamModels) {
       const exists = antigravityModelMappings.value.some((mapping) => mapping.from === model)
@@ -5139,12 +5154,20 @@ const syncAntigravityUpstreamModels = async () => {
       appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataIncomplete'))
       return
     }
-    if (addedCount > 0) {
+    if (removedCount > 0) {
+      appStore.showSuccess(
+        t('admin.accounts.syncUpstreamModelsPrunedSuccess', {
+          total: upstreamModels.length,
+          removed: removedCount,
+          added: addedCount
+        })
+      )
+    } else if (addedCount > 0) {
       appStore.showSuccess(t('admin.accounts.syncUpstreamModelsSuccess', { count: addedCount, total: upstreamModels.length }))
     } else {
       appStore.showInfo(t('admin.accounts.syncUpstreamModelsNoChanges', { count: upstreamModels.length }))
     }
-    if (hasPartialMetadata) {
+    if (hasPartialMetadata && props.account?.platform !== 'antigravity') {
       appStore.showWarning(t('admin.accounts.syncUpstreamModelsMetadataPartial'))
     }
   } catch (error) {
