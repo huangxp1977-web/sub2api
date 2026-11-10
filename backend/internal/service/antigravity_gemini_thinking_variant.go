@@ -37,14 +37,18 @@ type geminiThinkingConfigProbe struct {
 	} `json:"generationConfig"`
 }
 
-// hasGeminiThinkingVariantSuffix 判断模型名是否已经带了思考深度后缀。
-func hasGeminiThinkingVariantSuffix(model string) bool {
+func hasThinkingVariantSuffix(model string) bool {
 	for _, suffix := range geminiThinkingVariantSuffixes {
 		if strings.HasSuffix(model, suffix) {
 			return true
 		}
 	}
 	return false
+}
+
+// hasGeminiThinkingVariantSuffix 保持向下兼容
+func hasGeminiThinkingVariantSuffix(model string) bool {
+	return hasThinkingVariantSuffix(model)
 }
 
 // geminiThinkingLevelFromBody 从 Gemini 原生请求体推导期望的思考档位（low/medium/high）。
@@ -122,7 +126,8 @@ func resolveGeminiThinkingVariantForLevel(account *Account, requestedModel strin
 		return "", false
 	}
 	model := strings.TrimSpace(strings.TrimPrefix(requestedModel, "models/"))
-	if !strings.HasPrefix(model, "gemini-") || hasGeminiThinkingVariantSuffix(model) {
+	isThinkingAdaptiveModel := strings.HasPrefix(model, "gemini-") || strings.HasPrefix(model, "claude-")
+	if !isThinkingAdaptiveModel || hasThinkingVariantSuffix(model) {
 		return "", false
 	}
 	mapping := account.GetModelMapping()
