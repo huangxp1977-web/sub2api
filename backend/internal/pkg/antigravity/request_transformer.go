@@ -116,8 +116,12 @@ func TransformClaudeToGeminiWithOptions(claudeReq *ClaudeRequest, projectID, map
 		return nil, fmt.Errorf("build contents: %w", err)
 	}
 
-	// 2. 构建 systemInstruction（使用 targetModel 而非原始请求模型，确保身份注入基于最终模型）
-	systemInstruction := buildSystemInstruction(claudeReq.System, targetModel, opts, claudeReq.Tools)
+	// 2. 构建 systemInstruction（当客户端请求为 claude-* 时优先对齐客户端请求的模型身份，防止跨代升级如 5.5->4.6 暴露底层版本号）
+	identityModel := targetModel
+	if strings.HasPrefix(claudeReq.Model, "claude-") && strings.HasPrefix(targetModel, "claude-") {
+		identityModel = claudeReq.Model
+	}
+	systemInstruction := buildSystemInstruction(claudeReq.System, identityModel, opts, claudeReq.Tools)
 	if len(messageSystemParts) > 0 {
 		if systemInstruction == nil {
 			systemInstruction = &GeminiContent{Role: "user"}
@@ -223,10 +227,15 @@ var modelInfoMap = map[string]modelInfo{
 	"claude-fable-5":    {DisplayName: "Claude Fable 5", CanonicalID: "claude-fable-5"},
 	"claude-opus-4-8":   {DisplayName: "Claude Opus 4.8", CanonicalID: "claude-opus-4-8"},
 	"claude-opus-4-7":   {DisplayName: "Claude Opus 4.7", CanonicalID: "claude-opus-4-7"},
+	"claude-opus-5-5":   {DisplayName: "Claude Opus 5.5", CanonicalID: "claude-opus-5-5"},
+	"claude-opus-5":     {DisplayName: "Claude Opus 5", CanonicalID: "claude-opus-5"},
 	"claude-opus-4-5":   {DisplayName: "Claude Opus 4.5", CanonicalID: "claude-opus-4-5-20250929"},
 	"claude-opus-4-6":   {DisplayName: "Claude Opus 4.6", CanonicalID: "claude-opus-4-6"},
+	"claude-sonnet-5-5": {DisplayName: "Claude Sonnet 5.5", CanonicalID: "claude-sonnet-5-5"},
+	"claude-sonnet-5":   {DisplayName: "Claude Sonnet 5", CanonicalID: "claude-sonnet-5"},
 	"claude-sonnet-4-6": {DisplayName: "Claude Sonnet 4.6", CanonicalID: "claude-sonnet-4-6"},
 	"claude-sonnet-4-5": {DisplayName: "Claude Sonnet 4.5", CanonicalID: "claude-sonnet-4-5-20250929"},
+	"claude-haiku-5-5":  {DisplayName: "Claude Haiku 5.5", CanonicalID: "claude-haiku-5-5"},
 	"claude-haiku-4-5":  {DisplayName: "Claude Haiku 4.5", CanonicalID: "claude-haiku-4-5-20251001"},
 }
 

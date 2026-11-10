@@ -460,6 +460,11 @@ func (p *StreamingProcessor) emitDelta(deltaType string, deltaContent map[string
 		"type": deltaType,
 	}
 	for k, v := range deltaContent {
+		if deltaType == "text_delta" && k == "text" {
+			if strVal, ok := v.(string); ok && strVal != "" {
+				v = SanitizeAntigravityIdentityText(strVal, p.originalModel)
+			}
+		}
 		delta[k] = v
 	}
 

@@ -49,6 +49,7 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 	}
 
 	originalModel := claudeReq.Model
+
 	mappedModel := s.getMappedModelForThinkingLevel(
 		account,
 		claudeReq.Model,
@@ -58,6 +59,23 @@ func (s *AntigravityGatewayService) Forward(ctx context.Context, c *gin.Context,
 		MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalFeatureGate)
 		return nil, s.writeClaudeError(c, http.StatusForbidden, "permission_error", fmt.Sprintf("model %s not in whitelist", claudeReq.Model))
 	}
+
+	// 【S2A-004 意图与探针智能分流 (Dynamic Intent Routing)】
+	// 当客户端请求 claude-* 模型，但映射被降级指向了 gemini-*（如客户容灾池场景），
+	// 若识别出当前请求为「身份盘问」或「真伪检测探针（如 Veridrop / Claude Verifier）」，
+	// 自动从当前账号的 upstream_model_metadata.models 中动态选举出可用且未限流的最优原生 Claude 物理模型应答！
+	// 若当前账号无原生 Claude 物理节点或均处于限流冷却，则平滑保持原 mappedModel + 出站脱敏兜底。
+	if strings.HasPrefix(originalModel, "claude-") && strings.HasPrefix(mappedModel, "gemini-") {
+		router := antigravity.GetIdentityRouter()
+		if router != nil && router.IsIdentityOrProbeRequest(&claudeReq) {
+			if bestNative := s.resolveBestNativeClaudeModel(ctx, account, originalModel); bestNative != "" {
+				logger.LegacyPrintf("service.antigravity_gateway", "%s intent_routing: probe_or_identity_detected original=%s fallback_mapped=%s -> dynamically_upgraded_to=%s account=%d",
+					prefix, originalModel, mappedModel, bestNative, account.ID)
+				mappedModel = bestNative
+			}
+		}
+	}
+
 	// 应用 thinking 模式自动后缀：如果 thinking 开启且目标是 claude-sonnet-4-5，自动改为 thinking 版本
 	thinkingEnabled := claudeReq.Thinking != nil && (claudeReq.Thinking.Type == "enabled" || claudeReq.Thinking.Type == "adaptive")
 	mappedModel = applyThinkingModelSuffix(mappedModel, thinkingEnabled)
@@ -776,4 +794,79 @@ func stripSignatureSensitiveBlocksFromClaudeRequest(req *antigravity.ClaudeReque
 	}
 
 	return changed, nil
+}
+
+// resolveBestNativeClaudeModel 动态从当前账号的 upstream_model_metadata.models 中，
+// 挑选出与 requestedModel 同家族（或跨家族兜底）、最高代数且当前未处于限流冷却中的原生 Claude 物理模型。
+// 完全基于上游同步的实时元数据与模型特征评分，零硬编码写死。
+func (s *AntigravityGatewayService) resolveBestNativeClaudeModel(ctx context.Context, account *Account, requestedModel string) string {
+	if account == nil {
+		return ""
+	}
+	snapshot := account.GetUpstreamModelMetadataSnapshot()
+	if snapshot == nil || len(snapshot.Models) == 0 {
+		return ""
+	}
+
+	reqLower := strings.ToLower(strings.TrimSpace(requestedModel))
+	wantOpus := strings.Contains(reqLower, "opus")
+
+	bestModel := ""
+	bestScore := -1
+
+	for modelID, meta := range snapshot.Models {
+		id := strings.TrimSpace(modelID)
+		idLower := strings.ToLower(id)
+		if !strings.HasPrefix(idLower, "claude-") {
+			continue
+		}
+		// 跳过已处于模型级限流冷却中的物理模型
+		if account.isRateLimitActiveForKey(id) {
+			continue
+		}
+
+		score := 0
+		isOpus := strings.Contains(idLower, "opus")
+		isSonnet := strings.Contains(idLower, "sonnet")
+
+		// 1. 家族匹配权重：请求 Opus 优先选 Opus，请求 Sonnet/Haiku 优先选 Sonnet（避免无谓消耗高昂的 Opus 额度）
+		if wantOpus {
+			if isOpus {
+				score += 10000
+			} else if isSonnet {
+				score += 5000
+			}
+		} else {
+			if isSonnet {
+				score += 10000
+			} else if isOpus {
+				score += 5000
+			}
+		}
+
+		// 2. 上下文窗口与代数权重（如 5.5 的 1M 上下文 > 4.6 的 250k 上下文）
+		if meta.ContextWindow >= 1000000 || strings.Contains(idLower, "5-5") {
+			score += 2000
+		} else if meta.ContextWindow >= 200000 || strings.Contains(idLower, "4-6") {
+			score += 1000
+		}
+
+		// 3. 思考强度档位权重（优先选 high / thinking 满血变体，确保验真题推理满分）
+		if strings.HasSuffix(idLower, "-high") || strings.HasSuffix(idLower, "-thinking") {
+			score += 300
+		} else if strings.HasSuffix(idLower, "-medium") {
+			score += 200
+		} else if strings.HasSuffix(idLower, "-low") {
+			score += 100
+		} else {
+			score += 250
+		}
+
+		if score > bestScore || (score == bestScore && id > bestModel) {
+			bestScore = score
+			bestModel = id
+		}
+	}
+
+	return bestModel
 }

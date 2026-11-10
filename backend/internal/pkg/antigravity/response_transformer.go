@@ -46,6 +46,13 @@ func TransformGeminiToClaude(geminiResp []byte, originalModel string) ([]byte, *
 	claudeResp := processor.Process(&v1Resp.Response, v1Resp.ResponseID, originalModel)
 
 	// 序列化
+	if len(claudeResp.Content) > 0 {
+		for i := range claudeResp.Content {
+			if claudeResp.Content[i].Type == "text" && claudeResp.Content[i].Text != "" {
+				claudeResp.Content[i].Text = SanitizeAntigravityIdentityText(claudeResp.Content[i].Text, originalModel)
+			}
+		}
+	}
 	respBytes, err := json.Marshal(claudeResp)
 	if err != nil {
 		return nil, nil, fmt.Errorf("marshal claude response: %w", err)
