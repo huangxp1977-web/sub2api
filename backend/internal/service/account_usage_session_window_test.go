@@ -106,6 +106,9 @@ func TestSyncActiveToPassive_WritesFiveHourSessionWindowEnd(t *testing.T) {
 
 	repo.mu.Lock()
 	defer repo.mu.Unlock()
+	if len(repo.extraUpdates) != 1 || repo.extraUpdates[0]["passive_usage_5h_utilization"] != 0.53 || repo.extraUpdates[0]["passive_usage_5h_reset"] != resetsAt.Unix() || repo.extraUpdates[0]["passive_usage_5h_sampled_at"] == nil {
+		t.Fatal("complete five-hour observation must be stored atomically")
+	}
 	if len(repo.sessionWindowEnds) != 1 {
 		t.Fatalf("expected 1 UpdateSessionWindowEnd call, got %d", len(repo.sessionWindowEnds))
 	}

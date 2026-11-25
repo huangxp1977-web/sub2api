@@ -584,6 +584,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		IsExclusive:                     input.IsExclusive,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
+		FiveHourLimitUSD:                normalizeLimit(input.FiveHourLimitUSD),
+		FiveHourLimitEnabled:            input.FiveHourLimitEnabled != nil && *input.FiveHourLimitEnabled,
 		DailyLimitUSD:                   dailyLimit,
 		WeeklyLimitUSD:                  weeklyLimit,
 		MonthlyLimitUSD:                 monthlyLimit,
@@ -831,6 +833,12 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 限额字段：nil 表示不修改，负数表示"无限制"，0 表示"不允许用量"，正数表示具体限额。
 	if input.DailyLimitUSD != nil {
 		group.DailyLimitUSD = normalizeLimit(input.DailyLimitUSD)
+	}
+	if input.FiveHourLimitUSD != nil {
+		group.FiveHourLimitUSD = normalizeLimit(input.FiveHourLimitUSD)
+	}
+	if input.FiveHourLimitEnabled != nil {
+		group.FiveHourLimitEnabled = *input.FiveHourLimitEnabled
 	}
 	if input.WeeklyLimitUSD != nil {
 		group.WeeklyLimitUSD = normalizeLimit(input.WeeklyLimitUSD)

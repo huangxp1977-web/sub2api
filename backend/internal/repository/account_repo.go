@@ -537,6 +537,26 @@ func (r *accountRepository) updateLockedAccount(
 		return nil, err
 	}
 	account.Extra = extra
+	if account.Platform == service.PlatformAnthropic {
+		rows, err := client.QueryContext(ctx, `SELECT credentials->>'subscription_created_at' FROM accounts WHERE id=$1 FOR UPDATE`, account.ID)
+		if err != nil {
+			return nil, err
+		}
+		var anchor sql.NullString
+		if rows.Next() {
+			err = rows.Scan(&anchor)
+		}
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+		if anchor.Valid && anchor.String != "" {
+			if account.Credentials == nil {
+				account.Credentials = map[string]any{}
+			}
+			account.Credentials["subscription_created_at"] = anchor.String
+		}
+	}
 
 	schedulable := account.Schedulable
 	if account.Status == service.StatusError {
@@ -897,7 +917,8 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts
 		SET
-			credentials = $1::jsonb,
+			credentials = CASE WHEN platform='anthropic' AND NULLIF(credentials->>'subscription_created_at','') IS NOT NULL
+                THEN $1::jsonb || jsonb_build_object('subscription_created_at',credentials->>'subscription_created_at') ELSE $1::jsonb END,
 			extra = CASE
 				-- 正确性依赖（非防御）：OpenCode 分支必须先于 Ollama 分支求值。两分支
 				-- 的 WHEN 并不互斥：Ollama 分支的守卫是宽谓词——NOT(ollamaMatch(old)

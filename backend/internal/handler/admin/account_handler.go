@@ -1527,6 +1527,12 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *serv
 		if strings.TrimSpace(tokenInfo.Scope) != "" {
 			newCredentials["scope"] = tokenInfo.Scope
 		}
+		if tokenInfo.SubscriptionCreatedAt != "" {
+			newCredentials["subscription_created_at"] = tokenInfo.SubscriptionCreatedAt
+		}
+		if tokenInfo.PlanType == "pro" || tokenInfo.PlanType == "max" {
+			newCredentials["plan_type"] = tokenInfo.PlanType
+		}
 	}
 
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, account.ID, &service.UpdateAccountInput{

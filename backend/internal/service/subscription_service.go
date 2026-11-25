@@ -35,6 +35,7 @@ var (
 	ErrSubscriptionRestoreConflict = infraerrors.Conflict("SUBSCRIPTION_RESTORE_CONFLICT", "subscription already exists for this user and group")
 	ErrGroupNotSubscriptionType    = infraerrors.BadRequest("GROUP_NOT_SUBSCRIPTION_TYPE", "group is not a subscription type")
 	ErrInvalidInput                = infraerrors.BadRequest("INVALID_INPUT", "at least one of resetDaily, resetWeekly, or resetMonthly must be true")
+	ErrFiveHourLimitExceeded       = infraerrors.TooManyRequests("FIVE_HOUR_LIMIT_EXCEEDED", "five-hour subscription usage limit exceeded")
 	ErrDailyLimitExceeded          = infraerrors.TooManyRequests("DAILY_LIMIT_EXCEEDED", "daily usage limit exceeded")
 	ErrWeeklyLimitExceeded         = infraerrors.TooManyRequests("WEEKLY_LIMIT_EXCEEDED", "weekly usage limit exceeded")
 	ErrMonthlyLimitExceeded        = infraerrors.TooManyRequests("MONTHLY_LIMIT_EXCEEDED", "monthly usage limit exceeded")
@@ -192,11 +193,12 @@ func (s *SubscriptionService) invalidateSubscriptionCaches(userID, groupID int64
 
 // AssignSubscriptionInput 分配订阅输入
 type AssignSubscriptionInput struct {
-	UserID       int64
-	GroupID      int64
-	ValidityDays int
-	AssignedBy   int64
-	Notes        string
+	UserID         int64
+	GroupID        int64
+	ValidityDays   int
+	CalendarMonths int
+	AssignedBy     int64
+	Notes          string
 }
 
 // AssignSubscription 分配订阅给用户（不允许重复分配）
@@ -245,7 +247,7 @@ func (s *SubscriptionService) assignOrExtendSubscription(ctx context.Context, in
 
 	// 已有订阅，执行续期（在事务中完成所有更新）
 	if existingSub != nil {
-		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false); err != nil {
+		if err := s.updateExistingSubscriptionTerm(ctx, existingSub.ID, validityDays, input.Notes, false, input.CalendarMonths); err != nil {
 			return nil, false, err
 		}
 
@@ -293,6 +295,7 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 	validityDays int,
 	notes string,
 	assignmentSemantics bool,
+	calendarMonths ...int,
 ) error {
 	return s.withSubscriptionUpdateTx(ctx, func(txCtx context.Context) error {
 		existingSub, err := s.userSubRepo.GetByIDForUpdate(txCtx, subscriptionID)
@@ -315,6 +318,13 @@ func (s *SubscriptionService) updateExistingSubscriptionTerm(
 		newExpiresAt := existingSub.ExpiresAt.AddDate(0, 0, validityDays)
 		if isExpired {
 			newExpiresAt = now.AddDate(0, 0, validityDays)
+		}
+		if len(calendarMonths) > 0 && calendarMonths[0] > 0 {
+			base := existingSub.ExpiresAt
+			if isExpired {
+				base = now
+			}
+			newExpiresAt = addCalendarMonths(base, calendarMonths[0])
 		}
 		if newExpiresAt.After(MaxExpiresAt) {
 			newExpiresAt = MaxExpiresAt
@@ -390,6 +400,8 @@ func renewedSubscriptionTerm(existingSub *UserSubscription, notes string, starts
 	renewed.DailyWindowStart = &dailyWindowStart
 	renewed.WeeklyWindowStart = &periodicWindowStart
 	renewed.MonthlyWindowStart = &periodicWindowStart
+	renewed.FiveHourUsageUSD = 0
+	renewed.FiveHourWindowStart = nil
 	renewed.DailyUsageUSD = 0
 	renewed.WeeklyUsageUSD = 0
 	renewed.MonthlyUsageUSD = 0
@@ -419,6 +431,9 @@ func (s *SubscriptionService) createSubscription(ctx context.Context, input *Ass
 
 	now := time.Now()
 	expiresAt := now.AddDate(0, 0, validityDays)
+	if input.CalendarMonths > 0 {
+		expiresAt = addCalendarMonths(now, input.CalendarMonths)
+	}
 	if expiresAt.After(MaxExpiresAt) {
 		expiresAt = MaxExpiresAt
 	}
@@ -744,11 +759,21 @@ func (s *SubscriptionService) GetByID(ctx context.Context, id int64) (*UserSubsc
 // 返回缓存对象的浅拷贝，调用方可安全修改字段而不会污染缓存或触发 data race。
 func (s *SubscriptionService) GetActiveSubscription(ctx context.Context, userID, groupID int64) (*UserSubscription, error) {
 	key := subCacheKey(userID, groupID)
+	// Initialize only a uniquely identifiable native card. Ambiguous multi-card
+	// terms require the explicit admin endpoint; never guess another customer's start.
+	if initializer, ok := s.userSubRepo.(interface {
+		InitializeServiceTermForUser(context.Context, int64, int64) error
+	}); ok {
+		if err := initializer.InitializeServiceTermForUser(ctx, userID, groupID); err != nil {
+			return nil, err
+		}
+	}
 
 	// L1 缓存命中：返回浅拷贝
+	// Initialization changes the authoritative term; bypass cached terms for native groups.
 	if s.subCacheL1 != nil {
 		if v, ok := s.subCacheL1.Get(key); ok {
-			if sub, ok := v.(*UserSubscription); ok {
+			if sub, ok := v.(*UserSubscription); ok && (sub.Group == nil || (sub.Group.Platform != PlatformAnthropic && !sub.Group.HasFiveHourLimit())) {
 				cp := *sub
 				return &cp, nil
 			}
@@ -987,6 +1012,10 @@ func (s *SubscriptionService) EnsureWindowMaintenance(ctx context.Context, sub *
 // CheckUsageLimits 检查使用限额（返回错误如果超限）
 // 用于中间件的快速预检查，additionalCost 通常为 0
 func (s *SubscriptionService) CheckUsageLimits(ctx context.Context, sub *UserSubscription, group *Group, additionalCost float64) error {
+	group = subscriptionQuotaGroup(sub, group)
+	if !sub.CheckFiveHourLimitAt(group, additionalCost, s.now()) {
+		return ErrFiveHourLimitExceeded
+	}
 	if !sub.CheckDailyLimit(group, additionalCost) {
 		return ErrDailyLimitExceeded
 	}
@@ -1003,6 +1032,7 @@ func (s *SubscriptionService) CheckUsageLimits(ctx context.Context, sub *UserSub
 // 仅做内存检查，不触发 DB 写入。调用方必须在放行请求前同步完成窗口维护。
 // 返回 needsMaintenance 表示是否需要执行窗口维护并回读数据库快照。
 func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, group *Group) (needsMaintenance bool, err error) {
+	group = subscriptionQuotaGroup(sub, group)
 	now := s.now()
 	// 1. 验证订阅状态
 	if sub.Status == SubscriptionStatusExpired {
@@ -1034,6 +1064,9 @@ func (s *SubscriptionService) ValidateAndCheckLimits(sub *UserSubscription, grou
 	}
 
 	// 3. 检查用量限额
+	if group.HasFiveHourLimit() && sub.FiveHourUsageAt(now) >= *group.FiveHourLimitUSD {
+		return needsMaintenance, ErrFiveHourLimitExceeded
+	}
 	if !sub.CheckDailyLimit(group, 0) {
 		return needsMaintenance, ErrDailyLimitExceeded
 	}
@@ -1100,6 +1133,7 @@ type SubscriptionProgress struct {
 	GroupName     string               `json:"group_name"`
 	ExpiresAt     time.Time            `json:"expires_at"`
 	ExpiresInDays int                  `json:"expires_in_days"`
+	FiveHour      *UsageWindowProgress `json:"five_hour,omitempty"`
 	Daily         *UsageWindowProgress `json:"daily,omitempty"`
 	Weekly        *UsageWindowProgress `json:"weekly,omitempty"`
 	Monthly       *UsageWindowProgress `json:"monthly,omitempty"`
@@ -1143,6 +1177,27 @@ func (s *SubscriptionService) calculateProgress(sub *UserSubscription, group *Gr
 		ExpiresInDays: sub.DaysRemaining(),
 	}
 
+	if group.HasFiveHourLimit() && sub.FiveHourWindowStart != nil {
+		limit := *group.FiveHourLimitUSD
+		used := sub.FiveHourUsageAt(time.Now())
+		reset := sub.FiveHourWindowStart.Add(5 * time.Hour)
+		remaining := limit - used
+		if remaining < 0 {
+			remaining = 0
+		}
+		pct := 0.0
+		if limit > 0 {
+			pct = used / limit * 100
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		seconds := int64(time.Until(reset).Seconds())
+		if seconds < 0 {
+			seconds = 0
+		}
+		progress.FiveHour = &UsageWindowProgress{LimitUSD: limit, UsedUSD: used, RemainingUSD: remaining, Percentage: pct, WindowStart: *sub.FiveHourWindowStart, ResetsAt: reset, ResetsInSeconds: seconds}
+	}
 	// 日进度
 	if group.HasDailyLimit() && sub.DailyWindowStart != nil {
 		limit := *group.DailyLimitUSD

@@ -1,6 +1,8 @@
 package handler
 
 import (
+	"strconv"
+
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	middleware2 "github.com/Wei-Shaw/sub2api/internal/server/middleware"
@@ -188,4 +190,34 @@ func (h *SubscriptionHandler) GetSummary(c *gin.Context) {
 	}
 
 	response.Success(c, summary)
+}
+
+// GetAuthorizedAccountsUsage handles listing current user's authorized accounts usage
+// GET /api/v1/user/authorized-accounts/usage
+func (h *SubscriptionHandler) GetAuthorizedAccountsUsage(c *gin.Context) {
+	subject, ok := middleware2.GetAuthSubjectFromContext(c)
+	if !ok {
+		response.Unauthorized(c, "User not found in context")
+		return
+	}
+
+	var targetAccountID *int64
+	if accStr, present := c.GetQuery("account_id"); present {
+		id, err := strconv.ParseInt(accStr, 10, 64)
+		if err != nil || id <= 0 {
+			response.BadRequest(c, "Invalid account_id")
+			return
+		}
+		targetAccountID = &id
+	}
+
+	accounts, err := h.subscriptionService.ListAuthorizedAccountsUsage(c.Request.Context(), subject.UserID, targetAccountID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+
+	response.Success(c, gin.H{
+		"accounts": accounts,
+	})
 }

@@ -261,6 +261,84 @@ func (s *claudeOAuthService) RefreshToken(ctx context.Context, refreshToken, pro
 	return &tokenResp, nil
 }
 
+// FetchPlanType uses the same proxy-aware OAuth HTTP client. Unknown or malformed
+// flags never imply a free plan; callers retain the last successful value.
+func (s *claudeOAuthService) FetchPlanType(ctx context.Context, accessToken, proxyURL string) (string, error) {
+	plan, _, err := s.FetchProfile(ctx, accessToken, proxyURL, false)
+	return plan, err
+}
+
+// collectSubscription is false after the first successful persisted anchor. Plan
+// refresh remains dynamic; a later organization date must not move that anchor.
+func (s *claudeOAuthService) FetchProfile(ctx context.Context, accessToken, proxyURL string, collectSubscription bool) (string, string, error) {
+	client, err := s.clientFactory(proxyURL)
+	if err != nil {
+		return "", "", fmt.Errorf("create profile HTTP client: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	resp, err := client.R().SetContext(ctx).
+		SetHeader("Accept", "application/json").
+		SetHeader("Authorization", "Bearer "+accessToken).
+		SetHeader("anthropic-beta", "oauth-2025-04-20").
+		Get("https://api.anthropic.com/api/oauth/profile")
+	if err != nil {
+		return "", "", fmt.Errorf("profile request failed")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("profile status %d", resp.StatusCode)
+	}
+	plan, err := parseClaudeProfilePlanType(resp.Bytes())
+	if err != nil {
+		return "", "", err
+	}
+	anchor := ""
+	if collectSubscription {
+		anchor = parseClaudeSubscriptionCreatedAt(resp.Bytes())
+	}
+	return plan, anchor, nil
+}
+
+// Only the organization subscription timestamp is entitlement evidence. A
+// missing or malformed value remains retryable; account.created_at is ignored.
+func parseClaudeSubscriptionCreatedAt(body []byte) string {
+	var profile struct {
+		Organization struct {
+			SubscriptionCreatedAt string `json:"subscription_created_at"`
+		} `json:"organization"`
+	}
+	if json.Unmarshal(body, &profile) != nil {
+		return ""
+	}
+	stamp, err := time.Parse(time.RFC3339Nano, profile.Organization.SubscriptionCreatedAt)
+	if err != nil || stamp.IsZero() {
+		return ""
+	}
+	return stamp.UTC().Format(time.RFC3339Nano)
+}
+
+func parseClaudeProfilePlanType(body []byte) (string, error) {
+	var profile struct {
+		Account *struct {
+			Pro *bool `json:"has_claude_pro"`
+			Max *bool `json:"has_claude_max"`
+		} `json:"account"`
+	}
+	if err := json.Unmarshal(body, &profile); err != nil {
+		return "", fmt.Errorf("invalid profile flags")
+	}
+	if profile.Account == nil || profile.Account.Pro == nil || profile.Account.Max == nil {
+		return "", nil
+	}
+	if *profile.Account.Max {
+		return "max", nil
+	}
+	if *profile.Account.Pro {
+		return "pro", nil
+	}
+	return "", nil
+}
+
 func createReqClient(proxyURL string) (*req.Client, error) {
 	// 禁用 CookieJar，确保每次授权都是干净的会话
 	client := req.C().

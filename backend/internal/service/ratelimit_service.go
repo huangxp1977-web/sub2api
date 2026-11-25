@@ -2172,6 +2172,27 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 		}
 	}
 	if len(extraUpdates) > 0 {
+		// Store each complete window's own timestamp/reset atomically. Partial
+		// headers must not move the baseline of a different, older window.
+		for _, w := range []struct{ prefix, utilKey string }{{"5h", "session_window_utilization"}, {"7d", "passive_usage_7d_utilization"}} {
+			if _, ok := extraUpdates[w.utilKey]; !ok {
+				continue
+			}
+			raw := headers.Get("anthropic-ratelimit-unified-" + w.prefix + "-reset")
+			if ts, err := strconv.ParseInt(raw, 10, 64); err == nil && ts > 0 {
+				if ts > 1e11 {
+					ts /= 1000
+				}
+				extraUpdates["passive_usage_"+w.prefix+"_reset"] = ts
+				if w.prefix == "5h" {
+					extraUpdates["passive_usage_5h_utilization"] = extraUpdates[w.utilKey]
+				} else {
+					extraUpdates["passive_usage_7d_snapshot_utilization"] = extraUpdates[w.utilKey]
+					extraUpdates["passive_usage_7d_snapshot_reset"] = ts
+				}
+				extraUpdates["passive_usage_"+w.prefix+"_sampled_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+			}
+		}
 		extraUpdates["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
 		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
 			slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)

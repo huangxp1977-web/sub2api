@@ -132,15 +132,17 @@ type ExchangeCodeInput struct {
 
 // TokenInfo represents the token information stored in credentials
 type TokenInfo struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int64  `json:"expires_in"`
-	ExpiresAt    int64  `json:"expires_at"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	Scope        string `json:"scope,omitempty"`
-	OrgUUID      string `json:"org_uuid,omitempty"`
-	AccountUUID  string `json:"account_uuid,omitempty"`
-	EmailAddress string `json:"email_address,omitempty"`
+	SubscriptionCreatedAt string `json:"subscription_created_at,omitempty"`
+	PlanType              string `json:"plan_type,omitempty"`
+	AccessToken           string `json:"access_token"`
+	TokenType             string `json:"token_type"`
+	ExpiresIn             int64  `json:"expires_in"`
+	ExpiresAt             int64  `json:"expires_at"`
+	RefreshToken          string `json:"refresh_token,omitempty"`
+	Scope                 string `json:"scope,omitempty"`
+	OrgUUID               string `json:"org_uuid,omitempty"`
+	AccountUUID           string `json:"account_uuid,omitempty"`
+	EmailAddress          string `json:"email_address,omitempty"`
 }
 
 // ExchangeCode exchanges authorization code for tokens
@@ -282,24 +284,68 @@ func (s *OAuthService) exchangeCodeForToken(ctx context.Context, code, codeVerif
 		}
 	}
 
+	s.populatePlanType(ctx, tokenInfo, proxyURL)
 	return tokenInfo, nil
+}
+
+// Best effort: never emit an empty/unknown plan that could erase a saved value.
+func (s *OAuthService) populatePlanType(ctx context.Context, info *TokenInfo, proxyURL string) {
+	s.populateProfile(ctx, info, proxyURL, true)
+}
+
+func (s *OAuthService) populateProfile(ctx context.Context, info *TokenInfo, proxyURL string, collectSubscription bool) {
+	if info.AccessToken == "" {
+		return
+	}
+	if fetcher, ok := s.oauthClient.(interface {
+		FetchProfile(context.Context, string, string, bool) (string, string, error)
+	}); ok {
+		plan, anchor, err := fetcher.FetchProfile(ctx, info.AccessToken, proxyURL, collectSubscription)
+		if err == nil {
+			if plan == "pro" || plan == "max" {
+				info.PlanType = plan
+			}
+			if collectSubscription {
+				if stamp, err := time.Parse(time.RFC3339Nano, anchor); err == nil && !stamp.IsZero() {
+					info.SubscriptionCreatedAt = stamp.UTC().Format(time.RFC3339Nano)
+				}
+			}
+		}
+		return
+	}
+	fetcher, ok := s.oauthClient.(interface {
+		FetchPlanType(context.Context, string, string) (string, error)
+	})
+	if !ok || info.AccessToken == "" {
+		return
+	}
+	plan, err := fetcher.FetchPlanType(ctx, info.AccessToken, proxyURL)
+	if err == nil && (plan == "pro" || plan == "max") {
+		info.PlanType = plan
+	}
 }
 
 // RefreshToken refreshes an OAuth token
 func (s *OAuthService) RefreshToken(ctx context.Context, refreshToken string, proxyURL string) (*TokenInfo, error) {
+	return s.refreshTokenProfile(ctx, refreshToken, proxyURL, true)
+}
+
+func (s *OAuthService) refreshTokenProfile(ctx context.Context, refreshToken string, proxyURL string, collectSubscription bool) (*TokenInfo, error) {
 	tokenResp, err := s.oauthClient.RefreshToken(ctx, refreshToken, proxyURL)
 	if err != nil {
 		return nil, err
 	}
 
-	return &TokenInfo{
+	info := &TokenInfo{
 		AccessToken:  tokenResp.AccessToken,
 		TokenType:    tokenResp.TokenType,
 		ExpiresIn:    tokenResp.ExpiresIn,
 		ExpiresAt:    time.Now().Unix() + tokenResp.ExpiresIn,
 		RefreshToken: tokenResp.RefreshToken,
 		Scope:        tokenResp.Scope,
-	}, nil
+	}
+	s.populateProfile(ctx, info, proxyURL, collectSubscription)
+	return info, nil
 }
 
 // RefreshAccountToken refreshes token for an account
@@ -317,7 +363,7 @@ func (s *OAuthService) RefreshAccountToken(ctx context.Context, account *Account
 		}
 	}
 
-	return s.RefreshToken(ctx, refreshToken, proxyURL)
+	return s.refreshTokenProfile(ctx, refreshToken, proxyURL, account.GetCredential("subscription_created_at") == "")
 }
 
 // Stop stops the session store cleanup goroutine

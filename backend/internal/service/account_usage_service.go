@@ -700,11 +700,19 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, accountID
 
 	if usage.FiveHour != nil {
 		extraUpdates["session_window_utilization"] = usage.FiveHour.Utilization / 100
+		if usage.FiveHour.ResetsAt != nil {
+			extraUpdates["passive_usage_5h_utilization"] = usage.FiveHour.Utilization / 100
+			extraUpdates["passive_usage_5h_reset"] = usage.FiveHour.ResetsAt.Unix()
+			extraUpdates["passive_usage_5h_sampled_at"] = time.Now().UTC().Format(time.RFC3339Nano)
+		}
 	}
 	if usage.SevenDay != nil {
 		extraUpdates["passive_usage_7d_utilization"] = usage.SevenDay.Utilization / 100
 		if usage.SevenDay.ResetsAt != nil {
+			extraUpdates["passive_usage_7d_snapshot_utilization"] = usage.SevenDay.Utilization / 100
+			extraUpdates["passive_usage_7d_snapshot_reset"] = usage.SevenDay.ResetsAt.Unix()
 			extraUpdates["passive_usage_7d_reset"] = usage.SevenDay.ResetsAt.Unix()
+			extraUpdates["passive_usage_7d_sampled_at"] = time.Now().UTC().Format(time.RFC3339Nano)
 		}
 	}
 	if usage.SevenDayFable != nil {

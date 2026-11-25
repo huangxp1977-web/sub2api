@@ -463,5 +463,11 @@ func BuildClaudeAccountCredentials(tokenInfo *TokenInfo) map[string]any {
 	if tokenInfo.Scope != "" {
 		creds["scope"] = tokenInfo.Scope
 	}
+	if tokenInfo.SubscriptionCreatedAt != "" {
+		creds["subscription_created_at"] = tokenInfo.SubscriptionCreatedAt
+	}
+	if tokenInfo.PlanType == "pro" || tokenInfo.PlanType == "max" {
+		creds["plan_type"] = tokenInfo.PlanType
+	}
 	return creds
 }

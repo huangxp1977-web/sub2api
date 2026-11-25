@@ -181,6 +181,12 @@ func (s *PaymentService) createOrderInTx(ctx context.Context, req CreateOrderReq
 		return nil, err
 	}
 	providerSnapshot := buildPaymentOrderProviderSnapshot(sel, req)
+	if plan != nil && (plan.ValidityUnit == validityUnitMonth || plan.ValidityUnit == validityUnitMonths) {
+		if providerSnapshot == nil {
+			providerSnapshot = map[string]any{}
+		}
+		providerSnapshot["subscription_calendar_months"] = plan.ValidityDays
+	}
 	selectedInstanceID := ""
 	selectedProviderKey := ""
 	if sel != nil {

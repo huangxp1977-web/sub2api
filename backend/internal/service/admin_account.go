@@ -120,6 +120,12 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"passive_usage_7d_oi_utilization":        {},
 	"passive_usage_7d_oi_reset":              {},
 	"passive_usage_sampled_at":               {},
+	"passive_usage_5h_utilization":           {},
+	"passive_usage_5h_reset":                 {},
+	"passive_usage_5h_sampled_at":            {},
+	"passive_usage_7d_sampled_at":            {},
+	"passive_usage_7d_snapshot_utilization":  {},
+	"passive_usage_7d_snapshot_reset":        {},
 	"grok_usage_snapshot":                    {},
 	"grok_billing_snapshot":                  {},
 	"openai_responses_supported":             {},
@@ -652,7 +658,20 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	} else if len(input.Credentials) > 0 {
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
+		previousPlan := account.GetCredential("plan_type")
+		previousAnchor := account.GetCredential("subscription_created_at")
 		account.Credentials = MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		// Reauthorization sends fresh tokens as a replacement credentials object.
+		// Missing/failed profile enrichment must retain the last successful plan.
+		if account.Platform == PlatformAnthropic && account.IsOAuth() && input.Credentials["access_token"] != nil {
+			plan, _ := input.Credentials["plan_type"].(string)
+			if plan != "pro" && plan != "max" && previousPlan != "" {
+				account.Credentials["plan_type"] = previousPlan
+			}
+			if previousAnchor != "" {
+				account.Credentials["subscription_created_at"] = previousAnchor
+			}
+		}
 		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 		if err := NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
 			return nil, err
