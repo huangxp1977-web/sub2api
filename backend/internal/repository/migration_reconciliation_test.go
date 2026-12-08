@@ -102,3 +102,29 @@ func TestApplyMigrationsFS_DuplicateCacheWriteFilenamesStayIndependent(t *testin
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
+
+func TestApplyMigrationsFS_PreflightChecksumMismatchBeforeNewDDL(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+
+	prepareMigrationsBootstrapExpectations(mock)
+	mock.ExpectQuery("SELECT checksum FROM schema_migrations WHERE filename = \\$1").
+		WithArgs("001_new.sql").
+		WillReturnRows(sqlmock.NewRows([]string{"checksum"}))
+	mock.ExpectQuery("SELECT checksum FROM schema_migrations WHERE filename = \\$1").
+		WithArgs("254_openai_cache_write_ttl.sql").
+		WillReturnRows(sqlmock.NewRows([]string{"checksum"}).AddRow("tampered"))
+	mock.ExpectExec("SELECT pg_advisory_unlock\\(\\$1\\)").
+		WithArgs(migrationsAdvisoryLockID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	fsys := fstest.MapFS{
+		"001_new.sql":                    &fstest.MapFile{Data: []byte("CREATE TABLE side_effect(id integer);")},
+		"254_openai_cache_write_ttl.sql": &fstest.MapFile{Data: []byte("SELECT 254;")},
+	}
+	err = applyMigrationsFS(context.Background(), db, fsys)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "254_openai_cache_write_ttl.sql checksum mismatch")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
