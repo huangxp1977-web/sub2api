@@ -24,4 +24,6 @@
 
 ## S2A-012：已发布的管理员只读状态子集
 
-从冻结现役只移植 `GET /api/v1/admin/accounts/:id/claude-supply`、原账号快照回读及设置格式。沿用当前合规与管理员守卫，额外保持 JWT 会话要求；不返回绑定或凭据。不新增重绑、启停/`disabled` 或迁移、无任何写入。`012-read-red.log` 缺路由返回 404；`012-read-green.log` 用未确认合规的合成夹具得到 423，未改生产守卫；补齐合法的合成确认后 `012-read-final.log` 50 个具名用例通过，退出 0。已发布重绑和供给读写的实际存储/锁合约仍遗留。
+从冻结现役只移植 `GET /api/v1/admin/accounts/:id/claude-supply`、原账号快照回读及设置格式。沿用当前合规与管理员守卫，额外保持 JWT 会话要求；不返回绑定或凭据。不新增重绑、启停/`disabled` 或迁移、无任何写入。`012-read-red.log` 缺路由返回 404；`012-read-green.log` 用未确认合规的合成夹具得到 423，未改生产守卫；补齐合法的合成确认后 `012-read-final.log` 50 个具名用例通过，退出 0。
+
+已发布 POST 重绑另批移植：`012-rebind-red.log` 缺路由返回 404；`012-rebind-final.log` 57 个用例退出 0，含管理员 JWT + step-up、旧 revision 拒绝、仅现有记录改绑、无 toggle、原审计动作/省略请求体、SQL 账号锁和设置值 CAS 的正反对照。SQL 采用合成驱动测试，非真实 PostgreSQL 或生产写入。未新增资格、启停、`disabled` 或迁移；供给选择/dispatch 不在该批。

@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 )
 
 var errClaudeSupplyStorage = infraerrors.New(http.StatusServiceUnavailable, "CLAUDE_SUPPLY_STORAGE_UNAVAILABLE", "Claude supply admission storage is unavailable")
@@ -146,4 +147,14 @@ func (s *SettingService) loadClaudeSupplyAccountAdmission(ctx context.Context, a
 	stored.Effective = false
 	stored.ObservedAt = nil
 	return stored, raw, nil
+}
+
+func claudeSupplyTextValid(value string) bool {
+	return len(value) > 0 && len(value) <= 512 && strings.TrimSpace(value) == value && strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func claudeSupplyAdmissionEligible(record claudeSupplyRecord, platform string, now time.Time) bool {
+	return record.State == "enabled" && record.Order != nil && *record.Order >= 0 &&
+		claudeSupplyTextValid(record.AuthorizationRef) && record.Platform == platform &&
+		(record.ExpiresAt == nil || record.ExpiresAt.IsZero() || now.Before(*record.ExpiresAt))
 }
