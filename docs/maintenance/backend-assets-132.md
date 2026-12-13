@@ -21,3 +21,7 @@
 ## S2A-011：已发布 Chat 请求侧中和
 
 只移植冻结现役的标准 `/v1/chat/completions` 原生 API Key Chat、API Key → Responses、OAuth → Codex 转换路径已验钩子及规则。只处理匹配的 system/developer 开头，保留业务内容、角色、消息和工具；不复用旧 Antigravity 响应改写或扩展到其他平台。`011-red.log` 传输保真对照通过、四条指令策略对照失败（退出 1）；`011-green.log` 179 个具名测试及子例通过（退出 0）。原生 `/v1/responses` 及 SVG 各自接点未移植。
+
+## S2A-012：已发布的管理员只读状态子集
+
+从冻结现役只移植 `GET /api/v1/admin/accounts/:id/claude-supply`、原账号快照回读及设置格式。沿用当前合规与管理员守卫，额外保持 JWT 会话要求；不返回绑定或凭据。不新增重绑、启停/`disabled` 或迁移、无任何写入。`012-read-red.log` 缺路由返回 404；`012-read-green.log` 用未确认合规的合成夹具得到 423，未改生产守卫；补齐合法的合成确认后 `012-read-final.log` 50 个具名用例通过，退出 0。已发布重绑和供给读写的实际存储/锁合约仍遗留。

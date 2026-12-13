@@ -47,6 +47,7 @@ func RegisterAdminRoutes(
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
+		admin.GET("/accounts/:id/claude-supply", h.Admin.Account.ClaudeSupplyStatus(settingService))
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)
