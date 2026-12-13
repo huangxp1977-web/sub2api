@@ -17,3 +17,7 @@
 ## S2A-016：本地余额错误 Ops 分类
 
 从冻结现役移植普通按量余额拒绝处的单行本地 `billing_error` 标记及 Ops 测试。余额阈值、客户端 403、Google、订阅、Key 429、真实上游同码错误和历史库记录不变。`016-red.log` 退出 1，两个本地余额对照被归为 `api_error`，上游控制通过；`016-green.log` 退出 0，19 个具名测试及子例。
+
+## S2A-011：已发布 Chat 请求侧中和
+
+只移植冻结现役的标准 `/v1/chat/completions` 原生 API Key Chat、API Key → Responses、OAuth → Codex 转换路径已验钩子及规则。只处理匹配的 system/developer 开头，保留业务内容、角色、消息和工具；不复用旧 Antigravity 响应改写或扩展到其他平台。`011-red.log` 传输保真对照通过、四条指令策略对照失败（退出 1）；`011-green.log` 179 个具名测试及子例通过（退出 0）。原生 `/v1/responses` 及 SVG 各自接点未移植。

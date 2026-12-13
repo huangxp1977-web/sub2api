@@ -213,6 +213,12 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(
 	// the outbound request (for example GLM xhigh is forwarded as max).
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, upstreamBody, upstreamModel)
+	if isNativeChatInstructionRequest(c, account, body) && account.IsOpenAIApiKey() {
+		upstreamBody, err = neutralizeNativeChatInstructions(upstreamBody)
+		if err != nil {
+			return nil, fmt.Errorf("neutralize native Chat instructions: %w", err)
+		}
+	}
 	resp, err := s.sendCCUpstreamRequest(ctx, c, account, targetURL, upstreamBody, clientStream, token, customUA, grokCacheIdentity)
 	if err != nil {
 		return nil, err
