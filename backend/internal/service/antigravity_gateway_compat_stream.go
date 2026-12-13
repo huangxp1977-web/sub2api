@@ -354,6 +354,13 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithKeepaliveIn
 			}
 			resetAntigravityCompatTimer(timeoutTimer, timeout)
 			s.observeAntigravityGeminiSSELine(c, event.line)
+			if malformedAntigravitySSELine(event.line) {
+				if c.Writer.Written() || IsResponseCommitted(c) {
+					writeAntigravityCompatStreamError(c, adapter, writer, "malformed_function_call")
+					return session.collectResult(writer.Disconnected()), antigravity.ErrMalformedFunctionCall
+				}
+				return nil, antigravityMalformedRecoveryError(c)
+			}
 			session.consume(event.line)
 
 		case <-timeoutCh:

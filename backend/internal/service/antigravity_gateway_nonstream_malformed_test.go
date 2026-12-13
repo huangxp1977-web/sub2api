@@ -35,12 +35,16 @@ func TestAntigravityMalformedFunctionCallNonStreaming(t *testing.T) {
 					handle = svc.handleChatCompletionsNonStreamingFromAntigravity
 				}
 				_, err := handle(c, resp, time.Now(), "test-model")
-				require.Equal(t, tc.status, recorder.Code)
 				if tc.status == http.StatusBadGateway {
+					require.Equal(t, http.StatusOK, recorder.Code) // no HTTP response committed before failover
 					require.Error(t, err)
-					require.Contains(t, recorder.Body.String(), `"type":"malformed_function_call"`)
-					require.Contains(t, recorder.Body.String(), "MALFORMED_FUNCTION_CALL")
-					require.NotContains(t, recorder.Body.String(), `"status":"completed"`)
+					var failover *UpstreamFailoverError
+					require.ErrorAs(t, err, &failover)
+					require.Equal(t, http.StatusBadGateway, failover.StatusCode)
+					require.Equal(t, 1, failover.SameAccountRetryMax)
+					require.Contains(t, string(failover.ResponseBody), "MALFORMED_FUNCTION_CALL")
+					require.False(t, c.Writer.Written())
+					require.Empty(t, recorder.Body.String())
 				} else {
 					require.NoError(t, err)
 					if protocol == "responses" {

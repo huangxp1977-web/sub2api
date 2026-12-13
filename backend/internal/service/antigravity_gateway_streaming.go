@@ -940,6 +940,9 @@ func (s *AntigravityGatewayService) handleClaudeStreamToNonStreaming(c *gin.Cont
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return nil, err
 		}
+		if errors.Is(err, antigravity.ErrMalformedFunctionCall) {
+			return nil, antigravityMalformedRecoveryError(c)
+		}
 
 		errMsg := "Failed to parse upstream response"
 		errType := "upstream_error"
@@ -1111,6 +1114,16 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			lastDataAt = time.Now()
 			s.observeAntigravityGeminiSSELine(c, ev.line)
 
+			// Inspect the terminal failure before ProcessLine can emit tool_use or
+			// synthesize message_stop. A committed stream must never be replayed.
+			if malformedAntigravitySSELine(ev.line) {
+				if c.Writer.Written() || IsResponseCommitted(c) {
+					sendErrorEvent("malformed_function_call")
+					MarkResponseCommitted(c)
+					return &antigravityStreamResult{usage: finishUsage(), firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected()}, antigravity.ErrMalformedFunctionCall
+				}
+				return nil, antigravityMalformedRecoveryError(c)
+			}
 			// 处理 SSE 行，转换为 Claude 格式
 			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
 			if len(claudeEvents) > 0 {

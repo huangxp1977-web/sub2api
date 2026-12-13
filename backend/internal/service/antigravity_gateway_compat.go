@@ -443,7 +443,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		c.Header("x-request-id", requestID)
 	}
 	streamResult, err := s.consumeAntigravityCompatSuccess(c, call, resp)
-	if err != nil {
+	if err != nil && (!errors.Is(err, antigravity.ErrMalformedFunctionCall) || streamResult == nil) {
 		return nil, err
 	}
 	if streamResult.usage == nil {
@@ -463,7 +463,7 @@ func (s *AntigravityGatewayService) consumeAntigravityCompatResponse(
 		FirstTokenMs:                  streamResult.firstTokenMs,
 		ReasoningEffort:               call.request.reasoningEffort,
 		ClientDisconnect:              streamResult.clientDisconnect,
-	}, nil
+	}, err
 }
 
 func (s *AntigravityGatewayService) consumeAntigravityCompatSuccess(
@@ -651,7 +651,7 @@ func (s *AntigravityGatewayService) mapAntigravityCompatCollectionError(c *gin.C
 		return err
 	}
 	if errors.Is(err, antigravity.ErrMalformedFunctionCall) {
-		return s.writeAntigravityCompatError(c, http.StatusBadGateway, "malformed_function_call", err.Error())
+		return antigravityMalformedRecoveryError(c)
 	}
 	if strings.Contains(err.Error(), "stream data interval timeout") {
 		return s.writeAntigravityCompatError(c, http.StatusBadGateway, "upstream_timeout", "Upstream stream data interval timeout")
