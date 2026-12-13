@@ -20,7 +20,7 @@
 
 ## S2A-011：已发布 Chat 请求侧中和
 
-只移植冻结现役的标准 `/v1/chat/completions` 原生 API Key Chat、API Key → Responses、OAuth → Codex 转换路径已验钩子及规则。只处理匹配的 system/developer 开头，保留业务内容、角色、消息和工具；不复用旧 Antigravity 响应改写或扩展到其他平台。`011-red.log` 传输保真对照通过、四条指令策略对照失败（退出 1）；`011-green.log` 179 个具名测试及子例通过（退出 0）。原生 `/v1/responses` 及 SVG 各自接点未移植。
+只移植冻结现役的标准 `/v1/chat/completions` 原生 API Key Chat、API Key → Responses、OAuth → Codex 转换路径已验钩子及规则。只处理匹配的 system/developer 开头，保留业务内容、角色、消息和工具；不复用旧 Antigravity 响应改写或扩展到其他平台。`011-red.log` 传输保真对照通过、四条指令策略对照失败（退出 1）；`011-green.log` 179 个具名测试及子例通过（退出 0）。原生 API Key HTTP `/v1/responses` 已单独移植：`011-responses-red.log` 两个明确 SDK/CLI 开头失败、其余对照不变；补齐原 JSON 依赖后 `011-responses-final.log` 退出 0，41 个具名测试及子例。compact、替代路径、无 HTTP 标志和非精确注册路径仍不改；SVG 接点留给专项路由批。
 
 ## S2A-012：已发布的管理员只读状态子集
 
