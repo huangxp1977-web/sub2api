@@ -211,13 +211,11 @@ func (h *SubscriptionHandler) GetAuthorizedAccountsUsage(c *gin.Context) {
 		targetAccountID = &id
 	}
 
-	accounts, err := h.subscriptionService.ListAuthorizedAccountsUsage(c.Request.Context(), subject.UserID, targetAccountID)
+	projection, err := h.subscriptionService.ListAuthorizedAccountsUsageProjection(c.Request.Context(), subject.UserID, targetAccountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
 	}
 
-	response.Success(c, gin.H{
-		"accounts": accounts,
-	})
+	response.Success(c, projection)
 }
