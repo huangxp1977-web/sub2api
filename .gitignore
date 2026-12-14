@@ -133,6 +133,15 @@ deploy/docker-compose.override.yml
 .gocache/
 vite.config.js
 docs/*
+# Keep only the maintained anti-fool module requirements and plan eligible for Git.
+!docs/superpowers/
+docs/superpowers/*
+!docs/superpowers/specs/
+!docs/superpowers/plans/
+docs/superpowers/specs/*
+docs/superpowers/plans/*
+!docs/superpowers/specs/2026-12-02-anti-fool-module-requirements.md
+!docs/superpowers/plans/2026-12-06-anti-fool-module-execution-plan.md
 !docs/admin-api-keys.md
 !docs/mcp.md
 !docs/PAYMENT.md
