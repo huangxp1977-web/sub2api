@@ -61,8 +61,11 @@ func runIdentityClassificationRequest(ctx context.Context, send func(*http.Reque
 			}
 		}
 	}
-	const maxResponse = 16 << 10
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxResponse+1))
+	maxResponse := 16 << 10
+	if codexSSE {
+		maxResponse = 1 << 20
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, int64(maxResponse)+1))
 	if err != nil || ctx.Err() != nil {
 		return nil, "classifier_transport_failure"
 	}
