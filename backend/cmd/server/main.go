@@ -53,6 +53,13 @@ func init() {
 // initLogger configures the default slog handler based on gin.Mode().
 // In non-release mode, Debug level logs are enabled.
 func main() {
+	// Hosting recovery is an explicit operator invocation. It must be detected
+	// before flag.Parse (a positional argument would stop flag parsing) and exit
+	// before setup, migrations, caches and HTTP/upstream startup.
+	if hasHostingRecoveryArgs(os.Args[1:]) {
+		os.Exit(runHostingRecovery(os.Args[1:]))
+	}
+
 	logger.InitBootstrap()
 	defer logger.Sync()
 

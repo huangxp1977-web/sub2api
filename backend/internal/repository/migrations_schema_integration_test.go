@@ -182,6 +182,26 @@ WHERE ns.nspname = 'public'
 
 	// user_allowed_groups: created_at should be timestamptz
 	requireColumn(t, tx, "user_allowed_groups", "created_at", "timestamp with time zone", 0, false)
+
+	// Reconciliation coverage: custom five-hour window, service card ledger and
+	// service-term initialization must survive alongside the renumbered upstream
+	// cache-write migration (same SQL under 250 and 254).
+	requireColumn(t, tx, "groups", "five_hour_limit_enabled", "boolean", 0, false)
+	requireColumn(t, tx, "groups", "five_hour_limit_usd", "numeric", 0, true)
+	requireColumn(t, tx, "user_subscriptions", "five_hour_window_start", "timestamp with time zone", 0, true)
+	requireColumn(t, tx, "user_subscriptions", "five_hour_usage_usd", "numeric", 0, false)
+	requireColumn(t, tx, "user_subscriptions", "service_term_initialized_at", "timestamp with time zone", 0, true)
+	requireColumn(t, tx, "user_subscriptions", "service_term_source_account_id", "bigint", 0, true)
+	requireColumn(t, tx, "usage_logs", "cache_creation_30m_tokens", "integer", 0, false)
+	requireColumn(t, tx, "usage_logs", "cache_creation_12h_tokens", "integer", 0, false)
+	requireColumn(t, tx, "channel_model_pricing", "cache_write_12h_price", "numeric", 0, true)
+
+	var cardRoutesRegclass sql.NullString
+	require.NoError(t, tx.QueryRowContext(context.Background(), "SELECT to_regclass('public.subscription_service_card_routes')").Scan(&cardRoutesRegclass))
+	require.True(t, cardRoutesRegclass.Valid, "expected subscription_service_card_routes table to exist")
+	requireColumn(t, tx, "subscription_service_card_usage", "card_account_id", "bigint", 0, true)
+	requireColumn(t, tx, "subscription_service_card_usage", "routed_account_id", "bigint", 0, false)
+	requireIndex(t, tx, "subscription_service_card_usage", "idx_service_card_usage_window")
 }
 
 func TestMigrationsRunner_AuthIdentityAndPaymentSchemaStayAligned(t *testing.T) {
