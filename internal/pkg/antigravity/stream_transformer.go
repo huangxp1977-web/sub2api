@@ -1,0 +1,769 @@
+package antigravity
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"log"
+	"regexp/syntax"
+	"strings"
+	"unicode/utf8"
+)
+
+// BlockType 内容块类型
+type BlockType int
+
+const (
+	BlockTypeNone BlockType = iota
+	BlockTypeText
+	BlockTypeThinking
+	BlockTypeFunction
+)
+
+// UsageMapHook is a callback that can modify usage data before it's emitted in SSE events.
+type UsageMapHook func(usageMap map[string]any)
+
+// These are intentional abnormal-upstream termination thresholds, not truncation
+// limits: unresolved text may retain at most 1024 markers and 256 KiB of decoded
+// signature payload. Per-frame transport limits do not bound this accumulated queue.
+const (
+	maxPendingTextSignatures     = 1024
+	maxPendingTextSignatureBytes = 256 * 1024
+)
+
+// ErrPendingTextSignatureLimit reports a terminal malformed upstream stream.
+// Wrap the existing malformed-generation sentinel so the gateway's partial-result
+// billing path retains usage. Handlers commit an explicit error, never recovery/retry.
+var ErrPendingTextSignatureLimit = fmt.Errorf("%w: pending text signature budget exceeded", ErrMalformedFunctionCall)
+
+// textSignature marks a signature's position in the sanitizer's unresolved text.
+// Signature-only parts share that position until preceding text is resolved.
+type textSignature struct {
+	offset    int
+	signature string
+}
+
+// StreamingProcessor 流式响应处理器
+type StreamingProcessor struct {
+	blockType         BlockType
+	blockIndex        int
+	messageStartSent  bool
+	messageStopSent   bool
+	usedTool          bool
+	pendingSignature  string
+	trailingSignature string
+	originalModel     string
+	identityTail      identityStream
+	textSignatures    []textSignature
+	signatureBytes    int
+	err               error
+	webSearchQueries  []string
+	groundingChunks   []GeminiGroundingChunk
+	usageMapHook      UsageMapHook
+
+	// 累计 usage
+	inputTokens       int
+	outputTokens      int
+	cacheReadTokens   int
+	imageOutputTokens int
+	hasContent        bool
+}
+
+// NewStreamingProcessor 创建流式响应处理器
+func NewStreamingProcessor(originalModel string) *StreamingProcessor {
+	return &StreamingProcessor{
+		blockType:     BlockTypeNone,
+		originalModel: originalModel,
+	}
+}
+
+// Err returns the sticky terminal processing error, if any. After failure only
+// usage is consumed; neither ProcessLine nor Finish emits further events.
+func (p *StreamingProcessor) Err() error {
+	return p.err
+}
+
+func (p *StreamingProcessor) failSignatureBudget() {
+	p.err = ErrPendingTextSignatureLimit
+	p.textSignatures = nil
+	p.signatureBytes = 0
+	p.identityTail = identityStream{}
+	p.pendingSignature = ""
+	p.trailingSignature = ""
+	p.webSearchQueries = nil
+	p.groundingChunks = nil
+	p.blockType = BlockTypeNone
+}
+
+// SetUsageMapHook sets an optional hook that modifies usage maps before they are emitted.
+func (p *StreamingProcessor) SetUsageMapHook(fn UsageMapHook) {
+	p.usageMapHook = fn
+}
+
+func usageToMap(u ClaudeUsage) map[string]any {
+	m := map[string]any{
+		"input_tokens":  u.InputTokens,
+		"output_tokens": u.OutputTokens,
+	}
+	if u.CacheCreationInputTokens > 0 {
+		m["cache_creation_input_tokens"] = u.CacheCreationInputTokens
+	}
+	if u.CacheReadInputTokens > 0 {
+		m["cache_read_input_tokens"] = u.CacheReadInputTokens
+	}
+	if u.ImageOutputTokens > 0 {
+		m["image_output_tokens"] = u.ImageOutputTokens
+	}
+	return m
+}
+
+// ProcessLine 处理 SSE 行，返回 Claude SSE 事件
+func (p *StreamingProcessor) ProcessLine(line string) []byte {
+	return p.processLine(line, false)
+}
+
+// ConsumeUsageLine records terminal accounting without processing any content
+// or emitting events. Malformed tool frames must never enter the output path.
+func (p *StreamingProcessor) ConsumeUsageLine(line string) {
+	p.processLine(line, true)
+}
+
+func (p *StreamingProcessor) updateUsage(usage *GeminiUsageMetadata) {
+	if usage == nil {
+		return
+	}
+	p.inputTokens = max(usage.PromptTokenCount-usage.CachedContentTokenCount, 0)
+	p.outputTokens = usage.CandidatesTokenCount + usage.ThoughtsTokenCount
+	p.cacheReadTokens = usage.CachedContentTokenCount
+	p.imageOutputTokens = usage.ImageOutputTokens()
+}
+
+func (p *StreamingProcessor) processLine(line string, usageOnly bool) []byte {
+	line = strings.TrimSpace(line)
+	if line == "" || !strings.HasPrefix(line, "data:") {
+		return nil
+	}
+
+	data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if data == "" || data == "[DONE]" {
+		return nil
+	}
+
+	// 解包 v1internal 响应
+	var v1Resp V1InternalResponse
+	var envelope struct {
+		Response json.RawMessage `json:"response"`
+	}
+	if err := json.Unmarshal([]byte(data), &envelope); err != nil {
+		return nil
+	}
+	if len(envelope.Response) == 0 {
+		// A direct response also unmarshals into V1InternalResponse without
+		// an error, but leaves Response empty. Select the shape explicitly.
+		var directResp GeminiResponse
+		if err2 := json.Unmarshal([]byte(data), &directResp); err2 != nil {
+			return nil
+		}
+		v1Resp.Response = directResp
+		v1Resp.ResponseID = directResp.ResponseID
+		v1Resp.ModelVersion = directResp.ModelVersion
+	} else if err := json.Unmarshal([]byte(data), &v1Resp); err != nil {
+		return nil
+	}
+
+	geminiResp := &v1Resp.Response
+	if usageOnly || p.err != nil {
+		p.updateUsage(geminiResp.UsageMetadata)
+		return nil
+	}
+
+	var result bytes.Buffer
+
+	// 发送 message_start
+	if !p.messageStartSent {
+		_, _ = result.Write(p.emitMessageStart(&v1Resp))
+	}
+
+	// 更新 usage
+	// 注意：Gemini 的 promptTokenCount 包含 cachedContentTokenCount，
+	// 但 Claude 的 input_tokens 不包含 cache_read_input_tokens，需要减去。
+	// prompt 被拦截时上游可能只报 cachedContentTokenCount，差值下限为 0。
+	p.updateUsage(geminiResp.UsageMetadata)
+
+	// 处理 parts
+	if len(geminiResp.Candidates) > 0 && geminiResp.Candidates[0].Content != nil {
+		for _, part := range geminiResp.Candidates[0].Content.Parts {
+			_, _ = result.Write(p.processPart(&part))
+			if p.err != nil {
+				// Discard this entire frame, including any earlier content or start.
+				return nil
+			}
+		}
+	}
+
+	if len(geminiResp.Candidates) > 0 {
+		p.captureGrounding(geminiResp.Candidates[0].GroundingMetadata)
+	}
+
+	// 检查是否结束
+	if len(geminiResp.Candidates) > 0 {
+		finishReason := geminiResp.Candidates[0].FinishReason
+		if finishReason == "MALFORMED_FUNCTION_CALL" {
+			log.Printf("[Antigravity] MALFORMED_FUNCTION_CALL detected in stream for model %s", p.originalModel)
+			if geminiResp.Candidates[0].Content != nil {
+				if b, err := json.Marshal(geminiResp.Candidates[0].Content); err == nil {
+					log.Printf("[Antigravity] Malformed content: %s", string(b))
+				}
+			}
+		}
+		if finishReason != "" {
+			_, _ = result.Write(p.emitFinish(finishReason))
+		}
+	}
+
+	return result.Bytes()
+}
+
+// Finish 结束处理，返回最终事件和用量。
+// 若整个流未收到任何可解析的上游数据（messageStartSent == false），
+// 则不补发任何结束事件，防止客户端收到没有 message_start 的残缺流。
+func (p *StreamingProcessor) Finish() ([]byte, *ClaudeUsage) {
+	usage := &ClaudeUsage{
+		InputTokens:          p.inputTokens,
+		OutputTokens:         p.outputTokens,
+		CacheReadInputTokens: p.cacheReadTokens,
+		ImageOutputTokens:    p.imageOutputTokens,
+	}
+
+	if p.err != nil || !p.messageStartSent {
+		return nil, usage
+	}
+
+	var result bytes.Buffer
+	if !p.messageStopSent {
+		_, _ = result.Write(p.emitFinish(""))
+	}
+
+	return result.Bytes(), usage
+}
+
+// MessageStartSent 报告流中是否已发出过 message_start 事件（即是否收到过有效的上游数据）
+func (p *StreamingProcessor) MessageStartSent() bool {
+	return p.messageStartSent
+}
+
+// HasContent reports whether any substantive text, thinking, or tool calls were emitted.
+func (p *StreamingProcessor) HasContent() bool {
+	return p.hasContent
+}
+
+// emitMessageStart 发送 message_start 事件
+func (p *StreamingProcessor) emitMessageStart(v1Resp *V1InternalResponse) []byte {
+	if p.messageStartSent {
+		return nil
+	}
+
+	usage := ClaudeUsage{}
+	if v1Resp.Response.UsageMetadata != nil {
+		cached := v1Resp.Response.UsageMetadata.CachedContentTokenCount
+		usage.InputTokens = max(v1Resp.Response.UsageMetadata.PromptTokenCount-cached, 0)
+		usage.OutputTokens = v1Resp.Response.UsageMetadata.CandidatesTokenCount + v1Resp.Response.UsageMetadata.ThoughtsTokenCount
+		usage.CacheReadInputTokens = cached
+		usage.ImageOutputTokens = v1Resp.Response.UsageMetadata.ImageOutputTokens()
+	}
+
+	responseID := v1Resp.ResponseID
+	if responseID == "" {
+		responseID = v1Resp.Response.ResponseID
+	}
+	if responseID == "" {
+		responseID = generateAnthropicMsgID()
+	}
+
+	var usageValue any = usage
+	if p.usageMapHook != nil {
+		usageMap := usageToMap(usage)
+		p.usageMapHook(usageMap)
+		usageValue = usageMap
+	}
+
+	message := map[string]any{
+		"id":            responseID,
+		"type":          "message",
+		"role":          "assistant",
+		"content":       []any{},
+		"model":         p.originalModel,
+		"stop_reason":   nil,
+		"stop_sequence": nil,
+		"usage":         usageValue,
+	}
+
+	event := map[string]any{
+		"type":    "message_start",
+		"message": message,
+	}
+
+	p.messageStartSent = true
+	return p.formatSSE("message_start", event)
+}
+
+// processPart 处理单个 part
+func (p *StreamingProcessor) processPart(part *GeminiPart) []byte {
+	if p.err != nil {
+		return nil
+	}
+	var result bytes.Buffer
+	signature := part.ThoughtSignature
+
+	// 1. FunctionCall 处理
+	if part.FunctionCall != nil {
+		// 先处理 trailingSignature
+		if p.trailingSignature != "" {
+			_, _ = result.Write(p.endBlock())
+			_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
+			p.trailingSignature = ""
+		}
+
+		_, _ = result.Write(p.processFunctionCall(part.FunctionCall, signature))
+		return result.Bytes()
+	}
+
+	// 2. Text 处理
+	if part.Text != "" || part.Thought || signature != "" {
+		if part.Thought {
+			_, _ = result.Write(p.processThinking(part.Text, signature))
+		} else {
+			_, _ = result.Write(p.processText(part.Text, signature))
+		}
+	}
+
+	if p.err != nil {
+		return nil
+	}
+
+	// 3. InlineData (Image) 处理
+	if part.InlineData != nil && part.InlineData.Data != "" {
+		markdownImg := fmt.Sprintf("![image](data:%s;base64,%s)",
+			part.InlineData.MimeType, part.InlineData.Data)
+		_, _ = result.Write(p.processText(markdownImg, ""))
+	}
+
+	return result.Bytes()
+}
+
+func (p *StreamingProcessor) captureGrounding(grounding *GeminiGroundingMetadata) {
+	if grounding == nil {
+		return
+	}
+
+	if len(grounding.WebSearchQueries) > 0 && len(p.webSearchQueries) == 0 {
+		p.webSearchQueries = append([]string(nil), grounding.WebSearchQueries...)
+	}
+
+	if len(grounding.GroundingChunks) > 0 && len(p.groundingChunks) == 0 {
+		p.groundingChunks = append([]GeminiGroundingChunk(nil), grounding.GroundingChunks...)
+	}
+}
+
+// processThinking 处理 thinking
+func (p *StreamingProcessor) processThinking(text, signature string) []byte {
+	var result bytes.Buffer
+
+	// 处理之前的 trailingSignature
+	if p.trailingSignature != "" {
+		_, _ = result.Write(p.endBlock())
+		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
+		p.trailingSignature = ""
+	}
+
+	// A pending signature terminates its thinking block before more text or another signature.
+	if p.blockType == BlockTypeThinking && p.pendingSignature != "" && (text != "" || signature != "") {
+		_, _ = result.Write(p.endBlock())
+	}
+
+	// 开始或继续 thinking 块
+	if p.blockType != BlockTypeThinking {
+		_, _ = result.Write(p.endBlock())
+		_, _ = result.Write(p.startBlock(BlockTypeThinking, map[string]any{
+			"type":      "thinking",
+			"thinking":  "",
+			"signature": "",
+		}))
+	}
+
+	if text != "" {
+		p.hasContent = true
+		_, _ = result.Write(p.emitDelta("thinking_delta", map[string]any{
+			"thinking": text,
+		}))
+	}
+
+	// 暂存签名
+	if signature != "" {
+		p.pendingSignature = signature
+	}
+
+	return result.Bytes()
+}
+
+// processText 处理普通 text
+func (p *StreamingProcessor) processText(text, signature string) []byte {
+	var result bytes.Buffer
+
+	// Empty text signatures share the ordered queue without flushing the grammar.
+	if text == "" {
+		return p.emitIdentityText("", signature, false)
+	}
+
+	// 处理之前的 trailingSignature
+	if p.trailingSignature != "" {
+		_, _ = result.Write(p.endBlock())
+		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
+		p.trailingSignature = ""
+	}
+
+	// Text signatures are ordered markers, not semantic text boundaries. A
+	// marker must wait for any preceding unresolved identity prefix.
+	if p.blockType != BlockTypeText {
+		_, _ = result.Write(p.startBlock(BlockTypeText, map[string]any{
+			"type": "text",
+			"text": "",
+		}))
+	}
+
+	p.hasContent = true
+	_, _ = result.Write(p.emitIdentityText(text, signature, false))
+
+	return result.Bytes()
+}
+
+// emitIdentityText resolves original-text spans before releasing their signature
+// markers. A replacement spanning a marker is emitted atomically before that
+// marker; later original text stays after it. Real block transitions flush the
+// grammar, while signature-only thinking blocks leave its context intact.
+func (p *StreamingProcessor) emitIdentityText(text, signature string, flush bool) []byte {
+	if p.err != nil {
+		return nil
+	}
+	// Check before retaining even a single oversized signature. Never flush an
+	// unresolved identity prefix or drop markers to make room for more input.
+	if signature != "" && (len(p.textSignatures) >= maxPendingTextSignatures ||
+		len(signature) > maxPendingTextSignatureBytes-p.signatureBytes) {
+		p.failSignatureBudget()
+		return nil
+	}
+	state := &p.identityTail
+	text = state.pending + text
+	state.pending = ""
+	if signature != "" {
+		p.textSignatures = append(p.textSignatures, textSignature{len(text), signature})
+		p.signatureBytes += len(signature)
+	}
+
+	var result bytes.Buffer
+	var ready strings.Builder
+	emitReady := func() {
+		if ready.Len() == 0 {
+			return
+		}
+		if p.blockType != BlockTypeText {
+			_, _ = result.Write(p.startBlock(BlockTypeText, map[string]any{"type": "text", "text": ""}))
+		}
+		_, _ = result.Write(p.emitDeltaEvent("text_delta", map[string]any{"text": ready.String()}))
+		ready.Reset()
+	}
+	before := state.before
+	if !state.started {
+		before = -1
+	}
+	consumed := 0
+	emitSignatures := func() {
+		for len(p.textSignatures) > 0 && p.textSignatures[0].offset <= consumed {
+			emitReady()
+			_, _ = result.Write(p.stopBlock())
+			_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.textSignatures[0].signature))
+			p.signatureBytes -= len(p.textSignatures[0].signature)
+			p.textSignatures[0] = textSignature{}
+			p.textSignatures = p.textSignatures[1:]
+		}
+		if len(p.textSignatures) == 0 {
+			p.textSignatures = nil
+		}
+	}
+	emitSignatures()
+	for len(text) > 0 {
+		r, size := utf8.DecodeRuneInString(text)
+		candidate := strings.HasPrefix(p.originalModel, "claude-") &&
+			(r == '我' || ((r == 'I' || r == 'i') && !syntax.IsWordChar(before)))
+		if candidate && !flush && identityCanExtend(text, before) {
+			state.pending = strings.Clone(text)
+			break
+		}
+
+		// Use the sanitizer's rule order, but retain original byte positions
+		// so signatures inside a rewritten claim cannot overtake that claim.
+		span := size
+		output := text[:size]
+		if candidate {
+			for _, rule := range identityAnchoredRules {
+				if loc := rule.FindStringIndex(text); loc != nil {
+					span = loc[1]
+					output = SanitizeAntigravityIdentityText(text[:span], p.originalModel)
+					break
+				}
+			}
+		}
+		ready.WriteString(output)
+		before, _ = utf8.DecodeLastRuneInString(output)
+		state.started = true
+		text = text[span:]
+		consumed += span
+		emitSignatures()
+	}
+	emitReady()
+	if state.pending != "" && p.blockType == BlockTypeNone {
+		_, _ = result.Write(p.startBlock(BlockTypeText, map[string]any{"type": "text", "text": ""}))
+	}
+	for i := range p.textSignatures {
+		p.textSignatures[i].offset -= consumed
+	}
+	state.before = before
+	if flush {
+		*state = identityStream{}
+	}
+	return result.Bytes()
+}
+
+// processFunctionCall 处理 function call
+func (p *StreamingProcessor) processFunctionCall(fc *GeminiFunctionCall, signature string) []byte {
+	var result bytes.Buffer
+	_, _ = result.Write(p.endBlock())
+
+	p.usedTool = true
+	p.hasContent = true
+
+	toolID := fc.ID
+	if toolID == "" {
+		toolID = fmt.Sprintf("%s-%s", fc.Name, generateRandomID())
+	}
+
+	toolUse := map[string]any{
+		"type":  "tool_use",
+		"id":    toolID,
+		"name":  fc.Name,
+		"input": map[string]any{},
+	}
+
+	if signature != "" {
+		toolUse["signature"] = signature
+	}
+
+	_, _ = result.Write(p.startBlock(BlockTypeFunction, toolUse))
+
+	// 发送 input_json_delta
+	if fc.Args != nil {
+		argsJSON, _ := json.Marshal(fc.Args)
+		_, _ = result.Write(p.emitDelta("input_json_delta", map[string]any{
+			"partial_json": string(argsJSON),
+		}))
+	}
+
+	_, _ = result.Write(p.endBlock())
+
+	return result.Bytes()
+}
+
+// startBlock 开始新的内容块
+func (p *StreamingProcessor) startBlock(blockType BlockType, contentBlock map[string]any) []byte {
+	var result bytes.Buffer
+
+	if p.blockType != BlockTypeNone {
+		_, _ = result.Write(p.endBlock())
+	}
+
+	event := map[string]any{
+		"type":          "content_block_start",
+		"index":         p.blockIndex,
+		"content_block": contentBlock,
+	}
+
+	_, _ = result.Write(p.formatSSE("content_block_start", event))
+	p.blockType = blockType
+
+	return result.Bytes()
+}
+
+// endBlock 结束当前内容块
+func (p *StreamingProcessor) endBlock() []byte {
+	var result bytes.Buffer
+	if p.blockType == BlockTypeText {
+		_, _ = result.Write(p.emitIdentityText("", "", true))
+	}
+	p.identityTail = identityStream{}
+	_, _ = result.Write(p.stopBlock())
+	return result.Bytes()
+}
+
+// stopBlock closes only the protocol block, without flushing identity context.
+// Text signature markers use this; real content transitions use endBlock.
+func (p *StreamingProcessor) stopBlock() []byte {
+	if p.blockType == BlockTypeNone {
+		return nil
+	}
+
+	var result bytes.Buffer
+
+	// Thinking 块结束时发送暂存的签名
+	if p.blockType == BlockTypeThinking && p.pendingSignature != "" {
+		_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
+			"signature": p.pendingSignature,
+		}))
+		p.pendingSignature = ""
+	}
+
+	event := map[string]any{
+		"type":  "content_block_stop",
+		"index": p.blockIndex,
+	}
+
+	_, _ = result.Write(p.formatSSE("content_block_stop", event))
+
+	p.blockIndex++
+	p.blockType = BlockTypeNone
+
+	return result.Bytes()
+}
+
+// emitDelta 发送 delta 事件
+func (p *StreamingProcessor) emitDelta(deltaType string, deltaContent map[string]any) []byte {
+	if deltaType == "text_delta" {
+		if text, ok := deltaContent["text"].(string); ok {
+			return p.emitIdentityText(text, "", false)
+		}
+	}
+	return p.emitDeltaEvent(deltaType, deltaContent)
+}
+
+func (p *StreamingProcessor) emitDeltaEvent(deltaType string, deltaContent map[string]any) []byte {
+	delta := map[string]any{
+		"type": deltaType,
+	}
+	for k, v := range deltaContent {
+		delta[k] = v
+	}
+
+	event := map[string]any{
+		"type":  "content_block_delta",
+		"index": p.blockIndex,
+		"delta": delta,
+	}
+
+	return p.formatSSE("content_block_delta", event)
+}
+
+// emitEmptyThinkingWithSignature 发送空 thinking 块承载签名
+func (p *StreamingProcessor) emitEmptyThinkingWithSignature(signature string) []byte {
+	var result bytes.Buffer
+
+	_, _ = result.Write(p.startBlock(BlockTypeThinking, map[string]any{
+		"type":      "thinking",
+		"thinking":  "",
+		"signature": "",
+	}))
+	_, _ = result.Write(p.emitDelta("thinking_delta", map[string]any{
+		"thinking": "",
+	}))
+	_, _ = result.Write(p.emitDelta("signature_delta", map[string]any{
+		"signature": signature,
+	}))
+	_, _ = result.Write(p.stopBlock())
+
+	return result.Bytes()
+}
+
+// emitFinish 发送结束事件
+func (p *StreamingProcessor) emitFinish(finishReason string) []byte {
+	if p.err != nil {
+		return nil
+	}
+	var result bytes.Buffer
+
+	// 关闭最后一个块
+	_, _ = result.Write(p.endBlock())
+
+	// 处理 trailingSignature
+	if p.trailingSignature != "" {
+		_, _ = result.Write(p.emitEmptyThinkingWithSignature(p.trailingSignature))
+		p.trailingSignature = ""
+	}
+
+	if len(p.webSearchQueries) > 0 || len(p.groundingChunks) > 0 {
+		groundingText := buildGroundingText(&GeminiGroundingMetadata{
+			WebSearchQueries: p.webSearchQueries,
+			GroundingChunks:  p.groundingChunks,
+		})
+		if groundingText != "" {
+			_, _ = result.Write(p.startBlock(BlockTypeText, map[string]any{
+				"type": "text",
+				"text": "",
+			}))
+			_, _ = result.Write(p.emitDelta("text_delta", map[string]any{
+				"text": groundingText,
+			}))
+			_, _ = result.Write(p.endBlock())
+		}
+	}
+
+	// 确定 stop_reason
+	stopReason := "end_turn"
+	if p.usedTool {
+		stopReason = "tool_use"
+	} else if finishReason == "MAX_TOKENS" {
+		stopReason = "max_tokens"
+	}
+
+	usage := ClaudeUsage{
+		InputTokens:          p.inputTokens,
+		OutputTokens:         p.outputTokens,
+		CacheReadInputTokens: p.cacheReadTokens,
+		ImageOutputTokens:    p.imageOutputTokens,
+	}
+
+	var usageValue any = usage
+	if p.usageMapHook != nil {
+		usageMap := usageToMap(usage)
+		p.usageMapHook(usageMap)
+		usageValue = usageMap
+	}
+
+	deltaEvent := map[string]any{
+		"type": "message_delta",
+		"delta": map[string]any{
+			"stop_reason":   stopReason,
+			"stop_sequence": nil,
+		},
+		"usage": usageValue,
+	}
+
+	_, _ = result.Write(p.formatSSE("message_delta", deltaEvent))
+
+	if !p.messageStopSent {
+		stopEvent := map[string]any{
+			"type": "message_stop",
+		}
+		_, _ = result.Write(p.formatSSE("message_stop", stopEvent))
+		p.messageStopSent = true
+	}
+
+	return result.Bytes()
+}
+
+// formatSSE 格式化 SSE 事件
+func (p *StreamingProcessor) formatSSE(eventType string, data any) []byte {
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+
+	return []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", eventType, string(jsonData)))
+}
