@@ -1255,7 +1255,8 @@ func OpsErrorLoggerMiddleware(ops *service.OpsService) gin.HandlerFunc {
 			if message := strings.TrimSpace(parsed.Message); message != "" {
 				entry.UpstreamErrorMessage = &message
 			}
-			if status >= 400 {
+			preserveExplicitOverload := entry.OpenAIMessagesPostOutputOverload && entry.UpstreamStatusCode != nil && *entry.UpstreamStatusCode == http.StatusServiceUnavailable
+			if status >= 400 && !preserveExplicitOverload {
 				finalStatus := status
 				entry.UpstreamStatusCode = &finalStatus
 			}
@@ -1735,6 +1736,8 @@ func applyOpsUpstreamErrorEvents(entry *service.OpsInsertErrorLogInput, events [
 	}
 
 	entry.UpstreamStatusCode = nil
+	entry.RetryAfterSeconds = nil
+	entry.OpenAIMessagesPostOutputOverload = false
 	entry.UpstreamErrorMessage = nil
 	entry.UpstreamErrorDetail = nil
 	if last.Stage == string(service.GatewayFailureStageAccountAuth) {
@@ -1749,6 +1752,11 @@ func applyOpsUpstreamErrorEvents(entry *service.OpsInsertErrorLogInput, events [
 	}
 	if detail := strings.TrimSpace(last.Detail); detail != "" {
 		entry.UpstreamErrorDetail = &detail
+	}
+	entry.OpenAIMessagesPostOutputOverload = last.OpenAIMessagesPostOutputOverload
+	if last.OpenAIMessagesPostOutputOverload && last.Platform == service.PlatformOpenAI && last.UpstreamStatusCode >= http.StatusBadGateway && last.UpstreamStatusCode <= http.StatusServiceUnavailable && last.RetryAfterSeconds != nil && *last.RetryAfterSeconds > 0 {
+		seconds := *last.RetryAfterSeconds
+		entry.RetryAfterSeconds = &seconds
 	}
 }
 

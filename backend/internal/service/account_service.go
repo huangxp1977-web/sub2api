@@ -254,6 +254,12 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 		account.AutoPauseOnExpired = true
 	}
 
+	if err := validateOpenAIAnthropicMessagesExtra(account.Platform, account.Extra); err != nil {
+		return nil, err
+	}
+	if err := validateOpenAIAnthropicMessagesBindings(ctx, s.groupRepo, account, req.GroupIDs); err != nil {
+		return nil, err
+	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, fmt.Errorf("create account: %w", err)
 	}
@@ -344,7 +350,10 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		delete(extra, OllamaCloudUsageSessionExtraKey)
 		delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(extra, OllamaCloudUsageSnapshotExtraKey)
-		account.Extra = prepareCodexFingerprintExtraForUpdate(account, extra)
+		if err := validateOpenAIAnthropicMessagesExtra(account.Platform, extra); err != nil {
+			return nil, err
+		}
+		account.Extra = prepareCodexFingerprintExtraForUpdate(account, preserveOpenAIAnthropicMessagesExtra(account, extra))
 	} else {
 		account.Extra = prepareCodexFingerprintExtraForUpdate(account, account.Extra)
 	}
@@ -374,6 +383,9 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	// 先验证分组是否存在（在任何写操作之前）
 	if req.GroupIDs != nil {
 		if err := s.validateGroupIDsExist(ctx, *req.GroupIDs); err != nil {
+			return nil, err
+		}
+		if err := validateOpenAIAnthropicMessagesBindings(ctx, s.groupRepo, account, *req.GroupIDs); err != nil {
 			return nil, err
 		}
 	}

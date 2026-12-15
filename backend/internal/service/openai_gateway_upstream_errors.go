@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -195,7 +196,82 @@ func isOpenAIRequestScopedCapacityShed(upstreamMsg string, upstreamBody []byte) 
 		(!gjson.ValidBytes(upstreamBody) && isOpenAICapacityShedMessage(string(upstreamBody)))
 }
 
-const openAIRequestScopedRetryMaxDelay = 8 * time.Second
+const (
+	openAIRequestScopedRetryMaxDelay                  = 8 * time.Second
+	openAIAccountOverloadMaxCooldown                  = 30 * time.Minute
+	RetryAfterSourceHeader           RetryAfterSource = "retry_after_header"
+	RetryAfterSourceHTTPDate         RetryAfterSource = "retry_after_http_date"
+	RetryAfterSourceFallback         RetryAfterSource = "fallback"
+	RetryAfterSourceInvalid          RetryAfterSource = "invalid"
+)
+
+type RetryAfterSource string
+
+func openAIOverloadRetryAfterSecondsFromHeaders(headers http.Header) *int {
+	if headers == nil {
+		return nil
+	}
+	raw := strings.TrimSpace(headers.Get("Retry-After"))
+	seconds, err := strconv.Atoi(raw)
+	if err == nil && seconds > 0 && seconds <= int(openAIAccountOverloadMaxCooldown/time.Second) {
+		return &seconds
+	}
+	return nil
+}
+
+func openAIOverloadRetryAfterSeconds(responseBody []byte) *int {
+	for _, path := range []string{"error.headers.retry-after", "response.error.headers.retry-after"} {
+		raw := strings.TrimSpace(gjson.GetBytes(responseBody, path).String())
+		seconds, err := strconv.Atoi(raw)
+		if err == nil && seconds > 0 && seconds <= int(openAIAccountOverloadMaxCooldown/time.Second) {
+			return &seconds
+		}
+	}
+	return nil
+}
+
+func openAIOverloadCooldownUntil(now time.Time, responseHeaders http.Header, responseBody []byte, fallback time.Duration) (time.Time, RetryAfterSource) {
+	if fallback <= 0 {
+		fallback = 10 * time.Minute
+	}
+	if fallback > openAIAccountOverloadMaxCooldown {
+		fallback = openAIAccountOverloadMaxCooldown
+	}
+	fallbackUntil := now.Add(fallback)
+	values := []struct {
+		raw string
+	}{
+		{raw: responseHeaders.Get("Retry-After")},
+		{raw: gjson.GetBytes(responseBody, "error.headers.retry-after").String()},
+		{raw: gjson.GetBytes(responseBody, "response.error.headers.retry-after").String()},
+	}
+	sawInvalid := false
+	for _, value := range values {
+		raw := strings.TrimSpace(value.raw)
+		if raw == "" {
+			continue
+		}
+		if seconds, err := strconv.ParseFloat(raw, 64); err == nil && seconds > 0 && !math.IsNaN(seconds) && !math.IsInf(seconds, 0) {
+			maxSeconds := float64(openAIAccountOverloadMaxCooldown) / float64(time.Second)
+			if seconds >= maxSeconds {
+				return now.Add(openAIAccountOverloadMaxCooldown), RetryAfterSourceHeader
+			}
+			return now.Add(time.Duration(seconds * float64(time.Second))), RetryAfterSourceHeader
+		}
+		if resetAt, err := http.ParseTime(raw); err == nil && resetAt.After(now) {
+			delay := resetAt.Sub(now)
+			if delay > openAIAccountOverloadMaxCooldown {
+				delay = openAIAccountOverloadMaxCooldown
+			}
+			return now.Add(delay), RetryAfterSourceHTTPDate
+		}
+		sawInvalid = true
+	}
+	if sawInvalid {
+		return fallbackUntil, RetryAfterSourceInvalid
+	}
+	return fallbackUntil, RetryAfterSourceFallback
+}
 
 func openAIRequestScopedRetryDelay(responseHeaders http.Header, responseBody []byte) time.Duration {
 	type retryAfterValue struct {
@@ -387,7 +463,8 @@ func newOpenAIUpstreamFailoverError(
 	upstreamMsg string,
 	retryableOnSameAccount bool,
 ) *UpstreamFailoverError {
-	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody)
+	requestScopedCapacity := isOpenAIRequestScopedCapacityShed(upstreamMsg, responseBody) &&
+		!isOpenAIExplicitOverload(statusCode, upstreamMsg, responseBody)
 	failoverErr := &UpstreamFailoverError{
 		StatusCode:             statusCode,
 		ResponseBody:           responseBody,

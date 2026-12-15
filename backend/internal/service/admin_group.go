@@ -648,6 +648,10 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		group.AllowLive = false
 	}
 	sanitizeGroupReasoningEffortPolicy(group)
+	accountIDsToCopy, err = s.filterOpenAIAnthropicGroupCopies(ctx, group.Platform, 0, accountIDsToCopy)
+	if err != nil {
+		return nil, fmt.Errorf("check copied Anthropic account bindings: %w", err)
+	}
 	if err := s.groupRepo.Create(ctx, group); err != nil {
 		return nil, err
 	}
@@ -1139,6 +1143,11 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		accountIDsToCopy, err := s.groupRepo.GetAccountIDsByGroupIDs(ctx, uniqueSourceGroupIDs)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get accounts from source groups: %w", err)
+		}
+
+		accountIDsToCopy, err = s.filterOpenAIAnthropicGroupCopies(ctx, group.Platform, id, accountIDsToCopy)
+		if err != nil {
+			return nil, fmt.Errorf("check copied Anthropic account bindings: %w", err)
 		}
 
 		// 先清空当前分组的所有账号绑定

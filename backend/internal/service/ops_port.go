@@ -101,9 +101,11 @@ type OpsInsertErrorLogInput struct {
 	ErrorSource string
 	ErrorOwner  string
 
-	UpstreamStatusCode   *int
-	UpstreamErrorMessage *string
-	UpstreamErrorDetail  *string
+	UpstreamStatusCode               *int
+	RetryAfterSeconds                *int
+	OpenAIMessagesPostOutputOverload bool
+	UpstreamErrorMessage             *string
+	UpstreamErrorDetail              *string
 	// UpstreamErrors captures all upstream error attempts observed during handling this request.
 	// It is populated during request processing (gin context) and sanitized+serialized by OpsService.
 	UpstreamErrors []*OpsUpstreamErrorEvent

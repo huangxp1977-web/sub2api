@@ -25,9 +25,13 @@ func AnthropicToResponsesWithMinOutputTokens(req *AnthropicRequest, minOutputTok
 // AnthropicToResponsesOptions controls conversion and optional deferred effort
 // validation. Callers deferring validation must validate raw selections before
 // conversion and the final effort after applying their policy.
+type ReasoningSignatureReplayPolicy func(signature string) bool
+
 type AnthropicToResponsesOptions struct {
 	MinOutputTokens                int
 	DeferReasoningEffortValidation bool
+	SignatureReplayPolicy          ReasoningSignatureReplayPolicy
+	RequireReasoningSummary        bool
 }
 
 func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToResponsesOptions) (*ResponsesRequest, error) {
@@ -36,7 +40,7 @@ func AnthropicToResponsesWithOptions(req *AnthropicRequest, options AnthropicToR
 			return nil, err
 		}
 	}
-	input, err := convertAnthropicToResponsesInput(req.System, req.Messages)
+	input, err := convertAnthropicToResponsesInput(req.System, req.Messages, options.SignatureReplayPolicy, options.RequireReasoningSummary)
 	if err != nil {
 		return nil, err
 	}
@@ -139,7 +143,7 @@ func convertAnthropicToolChoiceToResponses(raw json.RawMessage) (json.RawMessage
 
 // convertAnthropicToResponsesInput builds the Responses API input items array
 // from the Anthropic system field and message list.
-func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage) ([]ResponsesInputItem, error) {
+func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMessage, signaturePolicy ReasoningSignatureReplayPolicy, requireReasoningSummary bool) ([]ResponsesInputItem, error) {
 	var out []ResponsesInputItem
 
 	// System prompt → developer role input item. ChatGPT Codex SSE behaves like
@@ -161,7 +165,7 @@ func convertAnthropicToResponsesInput(system json.RawMessage, msgs []AnthropicMe
 	}
 
 	for _, m := range msgs {
-		items, err := anthropicMsgToResponsesItems(m)
+		items, err := anthropicMsgToResponsesItems(m, signaturePolicy, requireReasoningSummary)
 		if err != nil {
 			return nil, err
 		}
@@ -200,12 +204,12 @@ func isAnthropicBillingHeaderText(text string) bool {
 
 // anthropicMsgToResponsesItems converts a single Anthropic message into one
 // or more Responses API input items.
-func anthropicMsgToResponsesItems(m AnthropicMessage) ([]ResponsesInputItem, error) {
+func anthropicMsgToResponsesItems(m AnthropicMessage, signaturePolicy ReasoningSignatureReplayPolicy, requireReasoningSummary bool) ([]ResponsesInputItem, error) {
 	switch m.Role {
 	case "user":
 		return anthropicUserToResponses(m.Content)
 	case "assistant":
-		return anthropicAssistantToResponses(m.Content)
+		return anthropicAssistantToResponses(m.Content, signaturePolicy, requireReasoningSummary)
 	default:
 		return anthropicUserToResponses(m.Content)
 	}
@@ -232,27 +236,22 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 	}
 
 	var out []ResponsesInputItem
-	var toolResultImageParts []ResponsesContentPart
-
-	// Extract tool_result blocks → function_call_output items.
-	// Images inside tool_results are extracted separately because the
-	// Responses API function_call_output.output only accepts strings.
-	for _, b := range blocks {
-		if b.Type != "tool_result" {
-			continue
+	var parts []ResponsesContentPart
+	flushParts := func() error {
+		if len(parts) == 0 {
+			return nil
 		}
-		outputText, imageParts := convertToolResultOutput(b)
-		out = append(out, ResponsesInputItem{
-			Type:   "function_call_output",
-			CallID: toResponsesCallID(b.ToolUseID),
-			Output: outputText,
-		})
-		toolResultImageParts = append(toolResultImageParts, imageParts...)
+		content, err := json.Marshal(parts)
+		if err != nil {
+			return err
+		}
+		out = append(out, ResponsesInputItem{Type: "message", Role: "user", Content: content})
+		parts = nil
+		return nil
 	}
 
-	// Remaining text + image blocks → user message with content parts.
-	// Also include images extracted from tool_results so the model can see them.
-	var parts []ResponsesContentPart
+	// Walk blocks once so function_call_output items retain their position
+	// relative to surrounding user text and images.
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -263,28 +262,34 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 			if uri := anthropicImageToDataURI(b.Source); uri != "" {
 				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
 			}
+		case "tool_result":
+			if err := flushParts(); err != nil {
+				return nil, err
+			}
+			outputText, imageParts := convertToolResultOutput(b)
+			out = append(out, ResponsesInputItem{
+				Type:   "function_call_output",
+				CallID: toResponsesCallID(b.ToolUseID),
+				Output: outputText,
+			})
+			// Images from tool_result cannot be placed inside function_call_output;
+			// emit them as a following user message without moving the result.
+			parts = append(parts, imageParts...)
 		}
 	}
-	parts = append(parts, toolResultImageParts...)
-
-	if len(parts) > 0 {
-		content, err := json.Marshal(parts)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, ResponsesInputItem{Type: "message", Role: "user", Content: content})
+	if err := flushParts(); err != nil {
+		return nil, err
 	}
-
 	return out, nil
 }
 
 // anthropicAssistantToResponses handles an Anthropic assistant message.
 // Text content → assistant message with output_text parts.
 // tool_use blocks → function_call items.
-// thinking blocks with signature → reasoning items (encrypted_content) so
-// multi-turn Grok/Codex prompt cache can reuse prior reasoning prefixes.
+// thinking signatures are replayed only when a caller policy accepts a valid
+// same-provider provenance envelope; untagged or foreign history is ignored.
 // thinking without signature remains ignored (not accepted as plain text input).
-func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, error) {
+func anthropicAssistantToResponses(raw json.RawMessage, signaturePolicy ReasoningSignatureReplayPolicy, requireReasoningSummary bool) ([]ResponsesInputItem, error) {
 	// Try plain string.
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
@@ -311,51 +316,87 @@ func anthropicAssistantToResponses(raw json.RawMessage) ([]ResponsesInputItem, e
 			continue
 		}
 		sig := strings.TrimSpace(b.Signature)
-		// Only replay provider ciphertext. Skip GPT/Codex-style gAAAA blobs and
-		// empty placeholders — xAI returns 400 on decrypt for foreign signatures.
-		if sig == "" || strings.HasPrefix(sig, "gAAAA") {
+		if sig == "" {
 			continue
 		}
-		// CC Switch carries a JSON reasoning item in this versioned envelope,
-		// not provider ciphertext. Ignore the foreign state when resuming directly.
-		if strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") {
+		encryptedContent := sig
+		if signaturePolicy == nil {
+			// Preserve legacy behavior for non-OpenAI bridge callers.
+			if strings.HasPrefix(sig, "gAAAA") || strings.HasPrefix(sig, "ccswitch-openai-reasoning-v1:") {
+				continue
+			}
+		} else {
+			if !signaturePolicy(sig) {
+				continue
+			}
+			var ok bool
+			encryptedContent, ok = DecodeResponsesReasoningSignature(sig, "openai")
+			if !ok {
+				encryptedContent, ok = DecodeResponsesReasoningSignature(sig, "grok")
+			}
+			if !ok {
+				continue
+			}
+		}
+		summary := strings.TrimSpace(b.Thinking)
+		if summary == "" && requireReasoningSummary {
+			// OpenAI Responses requires summary on reasoning input items. Without
+			// visible summary text there is no safe value to reconstruct; omit this
+			// reasoning item rather than send invalid input or invent provider text.
 			continue
 		}
-		items = append(items, ResponsesInputItem{
+		item := ResponsesInputItem{
 			Type:             "reasoning",
-			EncryptedContent: sig,
-		})
+			EncryptedContent: encryptedContent,
+		}
+		if requireReasoningSummary && summary != "" {
+			item.Summary = []ResponsesSummary{{Type: "summary_text", Text: summary}}
+		}
+		items = append(items, item)
 	}
 
-	// Text content → assistant message with output_text content parts.
-	text := extractAnthropicTextFromBlocks(blocks)
-	if text != "" {
-		parts := []ResponsesContentPart{{Type: "output_text", Text: text}}
-		partsJSON, err := json.Marshal(parts)
+	var textParts []ResponsesContentPart
+	flushText := func() error {
+		if len(textParts) == 0 {
+			return nil
+		}
+		partsJSON, err := json.Marshal(textParts)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		items = append(items, ResponsesInputItem{Type: "message", Role: "assistant", Content: partsJSON})
+		textParts = nil
+		return nil
 	}
 
-	// tool_use → function_call items.
+	// Walk visible assistant blocks once so text and tool_use retain their
+	// relative order. Thinking signatures intentionally remain before this
+	// visible sequence, matching the Responses continuation contract.
 	for _, b := range blocks {
-		if b.Type != "tool_use" {
-			continue
+		switch b.Type {
+		case "text":
+			if b.Text != "" {
+				textParts = append(textParts, ResponsesContentPart{Type: "output_text", Text: b.Text})
+			}
+		case "tool_use":
+			if err := flushText(); err != nil {
+				return nil, err
+			}
+			args := "{}"
+			if len(b.Input) > 0 {
+				args = string(b.Input)
+			}
+			items = append(items, ResponsesInputItem{
+				Type:      "function_call",
+				CallID:    toResponsesCallID(b.ID),
+				Name:      b.Name,
+				Arguments: args,
+			})
 		}
-		args := "{}"
-		if len(b.Input) > 0 {
-			args = string(b.Input)
-		}
-		fcID := toResponsesCallID(b.ID)
-		items = append(items, ResponsesInputItem{
-			Type:      "function_call",
-			CallID:    fcID,
-			Name:      b.Name,
-			Arguments: args,
-		})
 	}
-
+	if err := flushText(); err != nil {
+		return nil, err
+	}
 	return items, nil
 }
 

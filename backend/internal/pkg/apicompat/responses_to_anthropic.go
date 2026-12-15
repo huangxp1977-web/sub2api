@@ -15,6 +15,12 @@ import (
 // Anthropic Messages response. Reasoning output items are mapped to thinking
 // blocks; function_call items become tool_use blocks.
 func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicResponse {
+	return ResponsesToAnthropicWithSignatureSource(resp, model, "")
+}
+
+// ResponsesToAnthropicWithSignatureSource tags provider ciphertext so a later
+// Anthropic request can replay it only to the same Responses provider.
+func ResponsesToAnthropicWithSignatureSource(resp *ResponsesResponse, model, signatureSource string) *AnthropicResponse {
 	out := &AnthropicResponse{
 		ID:    resp.ID,
 		Type:  "message",
@@ -31,11 +37,15 @@ func ResponsesToAnthropic(resp *ResponsesResponse, model string) *AnthropicRespo
 			// Always surface encrypted_content as thinking.signature so Claude
 			// Code / multi-turn clients can send it back. Signature-only
 			// thinking blocks are valid when the model omits a visible summary.
-			if reasoningText != "" || strings.TrimSpace(item.EncryptedContent) != "" {
+			signature := item.EncryptedContent
+			if signatureSource != "" {
+				signature = EncodeResponsesReasoningSignature(signatureSource, signature)
+			}
+			if reasoningText != "" || strings.TrimSpace(signature) != "" {
 				blocks = append(blocks, AnthropicContentBlock{
 					Type:      "thinking",
 					Thinking:  reasoningText,
-					Signature: item.EncryptedContent,
+					Signature: signature,
 				})
 			}
 		case "message":
@@ -188,6 +198,7 @@ type ResponsesEventToAnthropicState struct {
 	// PendingThinkingSignature is filled from reasoning.encrypted_content and
 	// emitted as signature_delta before the thinking block is closed.
 	PendingThinkingSignature string
+	SignatureSource          string
 	HasToolCall              bool
 
 	// OutputIndexToBlockIdx maps Responses output_index → Anthropic content block index.
@@ -212,9 +223,16 @@ type ResponsesEventToAnthropicState struct {
 
 // NewResponsesEventToAnthropicState returns an initialised stream state.
 func NewResponsesEventToAnthropicState() *ResponsesEventToAnthropicState {
+	return NewResponsesEventToAnthropicStateWithSignatureSource("")
+}
+
+// NewResponsesEventToAnthropicStateWithSignatureSource tags provider ciphertext
+// emitted in thinking.signature_delta with its origin for safe continuation.
+func NewResponsesEventToAnthropicStateWithSignatureSource(source string) *ResponsesEventToAnthropicState {
 	return &ResponsesEventToAnthropicState{
 		OutputIndexToBlockIdx: make(map[int]int),
 		textByPart:            make(map[responsesTextPart]*strings.Builder),
+		SignatureSource:       source,
 		Created:               time.Now().Unix(),
 	}
 }
@@ -383,7 +401,7 @@ func resToAnthHandleOutputItemAdded(evt *ResponsesStreamEvent, state *ResponsesE
 		state.OutputIndexToBlockIdx[evt.OutputIndex] = idx
 		state.ContentBlockOpen = true
 		state.CurrentBlockType = "thinking"
-		state.PendingThinkingSignature = strings.TrimSpace(evt.Item.EncryptedContent)
+		state.PendingThinkingSignature = tagResponsesReasoningSignature(state.SignatureSource, strings.TrimSpace(evt.Item.EncryptedContent))
 
 		events = append(events, AnthropicStreamEvent{
 			Type:  "content_block_start",
@@ -627,7 +645,7 @@ func resToAnthHandleOutputItemDone(evt *ResponsesStreamEvent, state *ResponsesEv
 	// Capture encrypted_content on reasoning item done (often only present here).
 	if evt.Item.Type == "reasoning" {
 		if sig := strings.TrimSpace(evt.Item.EncryptedContent); sig != "" {
-			state.PendingThinkingSignature = sig
+			state.PendingThinkingSignature = tagResponsesReasoningSignature(state.SignatureSource, sig)
 		}
 	}
 

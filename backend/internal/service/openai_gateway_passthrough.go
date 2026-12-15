@@ -1679,17 +1679,22 @@ func openAIStreamFailedEventRetryableOnSameAccount(account *Account, payload []b
 	if account == nil {
 		return false
 	}
-	// 容量降载是请求级信号，不是账号级故障：上游只是让本次请求稍后再试。
-	// 换账号并不改变被降载的因素（客户端身份、模型容量都与账号无关），
-	// 只会让单个请求把整池账号逐个消耗掉，最终仍以同一个错误告终。
-	// 因此先在同一账号上做有界重试，用尽后才按常规流程切号。
+	// An explicit overload is an account-level cooldown signal even when it is
+	// carried inside HTTP 200 SSE. Do not spend the same account's retry budget
+	// on a response that already tells us to leave this account alone.
+	semanticStatus := openAIStreamFailureStatus(payload, message)
+	if isOpenAIExplicitOverload(semanticStatus, message, payload) {
+		return false
+	}
+	// Other capacity shedding remains request-scoped: retain the bounded
+	// same-account retry policy for signals that do not identify account overload.
 	if isOpenAIUpstreamCapacityShedEvent(payload) {
 		return true
 	}
 	if !account.IsPoolMode() {
 		return false
 	}
-	semanticStatus := openAIStreamFailedEventSemanticStatus(payload, message)
+	semanticStatus = openAIStreamFailedEventSemanticStatus(payload, message)
 	return account.IsPoolModeRetryableStatus(semanticStatus) ||
 		isOpenAITransientProcessingError(http.StatusBadRequest, message, payload)
 }
@@ -1702,6 +1707,7 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 	kind string,
 	payload []byte,
 	message string,
+	responseHeaders ...http.Header,
 ) string {
 	message = sanitizeUpstreamErrorMessage(strings.TrimSpace(message))
 	if message == "" {
@@ -1733,6 +1739,15 @@ func (s *OpenAIGatewayService) recordOpenAIStreamUpstreamError(
 			event.Platform = account.Platform
 			event.AccountID = account.ID
 			event.AccountName = account.Name
+		}
+		if statusCode == http.StatusServiceUnavailable && account != nil && account.Platform == PlatformOpenAI && isOpenAIExplicitOverload(statusCode, message, payload) {
+			event.OpenAIMessagesPostOutputOverload = kind == "http_error"
+			if len(responseHeaders) > 0 && responseHeaders[0] != nil {
+				event.RetryAfterSeconds = openAIOverloadRetryAfterSecondsFromHeaders(responseHeaders[0])
+			}
+			if event.RetryAfterSeconds == nil {
+				event.RetryAfterSeconds = openAIOverloadRetryAfterSeconds(payload)
+			}
 		}
 		appendOpsUpstreamError(c, event)
 	}
@@ -2125,7 +2140,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					if eventType == "response.failed" {
 						// The stream cannot be replayed after semantic output. Preserve the
 						// terminal event, while making the upstream failure queryable.
-						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage)
+						s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "stream_failed", dataBytes, failedMessage, resp.Header)
 					}
 				}
 				if !outputStarted {
@@ -2145,7 +2160,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(c, account.Platform, dataBytes, failedMessage); matched {
 							// 命中透传规则也要记录 ops 上游错误事件（对齐 CC/Messages 与
 							// antigravity 先例），否则透传命中的 failed 在监控中不可见。
-							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage)
+							s.recordOpenAIStreamUpstreamError(c, account, true, upstreamRequestID, "http_error", dataBytes, failedMessage, resp.Header)
 							MarkResponseCommitted(c)
 							c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 							c.JSON(status, gin.H{

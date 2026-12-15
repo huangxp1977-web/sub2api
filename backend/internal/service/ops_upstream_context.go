@@ -447,6 +447,9 @@ type OpsUpstreamErrorEvent struct {
 	// Outcome
 	UpstreamStatusCode int    `json:"upstream_status_code,omitempty"`
 	UpstreamRequestID  string `json:"upstream_request_id,omitempty"`
+	// Only set for explicit overload after OpenAI Messages output has started.
+	OpenAIMessagesPostOutputOverload bool `json:"-"`
+	RetryAfterSeconds                *int `json:"retry_after_seconds,omitempty"`
 
 	// UpstreamURL is the actual upstream URL that was called (host + path, query/fragment stripped).
 	// Helps debug 404/routing errors by showing which endpoint was targeted.

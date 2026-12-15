@@ -1435,50 +1435,66 @@ func (s *defaultOpenAIAccountScheduler) selectByLoadBalance(
 		accounts = modelFiltered
 	}
 
-	filterStats := openAISelectionFilterStats{pool: len(accounts)}
-	filtered := make([]*Account, 0, len(accounts))
-	loadReq := make([]AccountWithConcurrency, 0, len(accounts))
-	for i := range accounts {
-		account := &accounts[i]
-		if req.ExcludedIDs != nil {
-			if _, excluded := req.ExcludedIDs[account.ID]; excluded {
-				filterStats.exclude("excluded")
+	filterCandidates := func(candidates []Account) ([]*Account, []AccountWithConcurrency, openAISelectionFilterStats) {
+		stats := openAISelectionFilterStats{pool: len(candidates)}
+		filtered := make([]*Account, 0, len(candidates))
+		loadReq := make([]AccountWithConcurrency, 0, len(candidates))
+		for i := range candidates {
+			account := &candidates[i]
+			if req.ExcludedIDs != nil {
+				if _, excluded := req.ExcludedIDs[account.ID]; excluded {
+					stats.exclude("excluded")
+					continue
+				}
+			}
+			if !account.IsSchedulable() {
+				stats.exclude("not_schedulable")
 				continue
 			}
+			if account.Platform != NormalizeOpenAICompatiblePlatform(req.Platform) || !account.IsOpenAICompatible() {
+				stats.exclude("platform_mismatch")
+				continue
+			}
+			if s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
+				stats.exclude("runtime_blocked")
+				continue
+			}
+			// require_privacy_set is a group-scoped eligibility gate. Do not mutate the
+			// shared account: another group may intentionally allow accounts whose
+			// upstream privacy setting has not been confirmed.
+			// Select already resolved the group requirement into req.
+			if req.RequirePrivacySet && !account.IsPrivacySet() {
+				stats.exclude("privacy_not_set")
+				continue
+			}
+			if compatible, reason := s.isAccountRequestCompatibleReason(ctx, account, req); !compatible {
+				stats.exclude(reason)
+				continue
+			}
+			if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
+				stats.exclude("transport_incompatible")
+				continue
+			}
+			filtered = append(filtered, account)
+			loadReq = append(loadReq, AccountWithConcurrency{
+				ID:             account.ID,
+				MaxConcurrency: account.EffectiveLoadFactor(),
+			})
 		}
-		if !account.IsSchedulable() {
-			filterStats.exclude("not_schedulable")
-			continue
+		return filtered, loadReq, stats
+	}
+
+	filtered, loadReq, filterStats := filterCandidates(accounts)
+	routeSource, hasRouteSource := CompositeRouteSourceFromContext(ctx)
+	if len(filtered) == 0 && req.GroupID != nil && hasRouteSource && routeSource == CompositeRouteSourceAccount {
+		// Account-owned composite routes require the public model mapping during
+		// compatibility filtering. A stale scheduler snapshot can omit that
+		// mapping (or omit a newly-added sibling), so refresh the persistent group
+		// pool before declaring a routing failure.
+		if fresh, refreshErr := s.service.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, *req.GroupID, NormalizeOpenAICompatiblePlatform(req.Platform)); refreshErr == nil {
+			accounts = fresh
+			filtered, loadReq, filterStats = filterCandidates(accounts)
 		}
-		if account.Platform != NormalizeOpenAICompatiblePlatform(req.Platform) || !account.IsOpenAICompatible() {
-			filterStats.exclude("platform_mismatch")
-			continue
-		}
-		if s.service.isOpenAIAccountRequestRuntimeBlocked(account, req.RequestedModel) {
-			filterStats.exclude("runtime_blocked")
-			continue
-		}
-		// require_privacy_set is a group-scoped eligibility gate. Do not mutate the
-		// shared account: another group may intentionally allow accounts whose
-		// upstream privacy setting has not been confirmed.
-		// Select already resolved the group requirement into req.
-		if req.RequirePrivacySet && !account.IsPrivacySet() {
-			filterStats.exclude("privacy_not_set")
-			continue
-		}
-		if compatible, reason := s.isAccountRequestCompatibleReason(ctx, account, req); !compatible {
-			filterStats.exclude(reason)
-			continue
-		}
-		if !s.isAccountTransportCompatible(account, req.RequiredTransport) {
-			filterStats.exclude("transport_incompatible")
-			continue
-		}
-		filtered = append(filtered, account)
-		loadReq = append(loadReq, AccountWithConcurrency{
-			ID:             account.ID,
-			MaxConcurrency: account.EffectiveLoadFactor(),
-		})
 	}
 	if len(filtered) == 0 {
 		return nil, 0, 0, 0, noAvailableOpenAISelectionError(req.RequestedModel, false, filterStats.summary(""))

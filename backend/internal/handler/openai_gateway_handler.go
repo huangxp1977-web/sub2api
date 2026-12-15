@@ -1422,6 +1422,12 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 			}()
 			return h.gatewayService.ForwardAsAnthropic(c.Request.Context(), c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
+		if errors.Is(err, service.ErrOpenAIMessagesRetryModelMismatch) {
+			// A capability mismatch did not dispatch to this account. Skip it
+			// without consuming a retry or recording an account health failure.
+			failedAccountIDs[account.ID] = struct{}{}
+			continue
+		}
 		var cyberBlockBodyMsg []byte
 		if service.GetOpsCyberPolicy(c) != nil {
 			cyberBlockBodyMsg = body

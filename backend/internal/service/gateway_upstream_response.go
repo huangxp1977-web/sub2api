@@ -706,6 +706,13 @@ func partialStreamUsageResult(c *gin.Context, resp *http.Response, streamResult 
 	}
 }
 
+const gatewayStreamTerminalErrorSentKey = "gateway_stream_terminal_error_sent"
+
+// GatewayStreamTerminalErrorSent distinguishes a complete error frame from partial stream output.
+func GatewayStreamTerminalErrorSent(c *gin.Context) bool {
+	return c != nil && c.GetBool(gatewayStreamTerminalErrorSentKey)
+}
+
 func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *Account, startTime time.Time, originalModel, mappedModel string, mimicClaudeCode bool) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -851,11 +858,16 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			// json.Marshal 不可能在已知 string-only 输入上失败，保守 fallback
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
-		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
+		frame := "event: error\ndata: " + string(body) + "\n\n"
+		if n, err := w.WriteString(frame); err == nil && n == len(frame) {
+			c.Set(gatewayStreamTerminalErrorSentKey, true)
+		}
 		flusher.Flush()
 	}
 
-	needModelReplace := originalModel != mappedModel
+	publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode)
+	needModelReplace := !messages && originalModel != mappedModel
+	seenMessageStart := false
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
 	sawTerminalEvent := false
 	useNoopDeltaKeepalive := c != nil && c.Request != nil && shouldUseClaudeCodeNoopDeltaKeepalive(c.GetHeader("User-Agent"))
@@ -986,7 +998,7 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 
 		if needModelReplace {
 			if msg, ok := event["message"].(map[string]any); ok {
-				if model, ok := msg["model"].(string); ok && model == mappedModel {
+				if model, ok := msg["model"].(string); ok && model != "" {
 					msg["model"] = originalModel
 					eventChanged = true
 				}
@@ -994,6 +1006,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		usagePatch := s.extractSSEUsagePatch(event)
+		if publicModel != "" && eventName == "message_start" && eventType == "message_start" && !seenMessageStart {
+			seenMessageStart = true
+			if eventChanged {
+				if msg, ok := event["message"].(map[string]any); ok {
+					if model, ok := msg["model"].(string); ok && model != publicModel {
+						msg["model"] = publicModel
+					}
+				}
+			} else {
+				dataLine = string(rewriteMessagesPublicModel([]byte(dataLine), "message.model", publicModel))
+			}
+		}
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1463,8 +1487,10 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	// 如果有模型映射，替换响应中的model字段
-	if originalModel != mappedModel {
-		body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
+	if publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode); messages {
+		body = rewriteMessagesJSONPublicModel(body, publicModel)
+	} else if originalModel != mappedModel {
+		body = s.replacePublicModelInResponseBody(body, originalModel)
 	}
 
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -1486,6 +1512,35 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 
 // replaceModelInResponseBody 替换响应体中的model字段
 // 使用 gjson/sjson 精确替换，避免全量 JSON 反序列化
+func rewriteMessagesJSONPublicModel(body []byte, publicModel string) []byte {
+	if publicModel == "" || gjson.GetBytes(body, "type").String() == "error" || gjson.GetBytes(body, "error").Exists() {
+		return body
+	}
+	return rewriteMessagesPublicModel(body, "model", publicModel)
+}
+
+// rewriteMessagesPublicModel leaves absent, non-string and identical fields untouched.
+func rewriteMessagesPublicModel(body []byte, path, publicModel string) []byte {
+	field := gjson.GetBytes(body, path)
+	if publicModel == "" || field.Type != gjson.String || field.Str == publicModel {
+		return body
+	}
+	if rewritten, err := sjson.SetBytes(body, path, publicModel); err == nil {
+		return rewritten
+	}
+	return body
+}
+
+func (s *GatewayService) replacePublicModelInResponseBody(body []byte, publicModel string) []byte {
+	if publicModel == "" || !gjson.GetBytes(body, "model").Exists() {
+		return body
+	}
+	if rewritten, err := sjson.SetBytes(body, "model", publicModel); err == nil {
+		return rewritten
+	}
+	return body
+}
+
 func (s *GatewayService) replaceModelInResponseBody(body []byte, fromModel, toModel string) []byte {
 	if m := gjson.GetBytes(body, "model"); m.Exists() && m.Str == fromModel {
 		newBody, err := sjson.SetBytes(body, "model", toModel)

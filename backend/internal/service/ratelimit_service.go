@@ -360,6 +360,10 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *Acc
 			s.handleCustomErrorCode(ctx, account, statusCode, extractUpstreamErrorMessage(responseBody))
 			return true
 		}
+		if account.Platform == PlatformOpenAI {
+			s.HandleOpenAIOverload(ctx, account, statusCode, headers, responseBody)
+			return false
+		}
 		s.handle529(ctx, account)
 		return false
 	}
@@ -2011,6 +2015,81 @@ func persistOpenAI429PlanType(ctx context.Context, repo AccountRepository, accou
 	}
 	account.Credentials["plan_type"] = planType
 	slog.Info("openai_429_plan_type_synced", "account_id", account.ID, "previous_plan_type", current, "plan_type", planType)
+}
+
+// HandleOpenAIOverload pauses an OpenAI account for a bounded explicit overload window.
+// It intentionally leaves the account active so the normal scheduler can restore it
+// after overload_until expires.
+func (s *RateLimitService) HandleOpenAIOverload(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) bool {
+	if statusCode != 529 && !isOpenAIExplicitOverload(statusCode, "", responseBody) {
+		return false
+	}
+	return s.handleOpenAIOverload(ctx, account, headers, responseBody)
+}
+
+func isOpenAIExplicitOverload(statusCode int, upstreamMsg string, responseBody []byte) bool {
+	if statusCode != http.StatusBadGateway && statusCode != http.StatusServiceUnavailable && statusCode != 529 {
+		return false
+	}
+	code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "error.code").String()))
+	if code == "" {
+		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "response.error.code").String()))
+	}
+	if code == "server_is_overloaded" || code == "slow_down" {
+		return true
+	}
+	message := strings.ToLower(strings.TrimSpace(upstreamMsg))
+	if message == "" {
+		message = strings.ToLower(strings.TrimSpace(extractUpstreamErrorMessage(responseBody)))
+	}
+	if message == "" {
+		message = strings.ToLower(strings.TrimSpace(gjson.GetBytes(responseBody, "response.error.message").String()))
+	}
+	return strings.Contains(message, "servers are currently overloaded") ||
+		strings.Contains(message, "server is overloaded") ||
+		strings.Contains(message, "selected model is at capacity")
+}
+
+func (s *RateLimitService) handleOpenAIOverload(ctx context.Context, account *Account, headers http.Header, responseBody []byte) bool {
+	if s == nil || account == nil || account.Platform != PlatformOpenAI {
+		return false
+	}
+	settings := (*OverloadCooldownSettings)(nil)
+	if s.settingService != nil {
+		var err error
+		settings, err = s.settingService.GetOverloadCooldownSettings(ctx)
+		if err != nil {
+			slog.Warn("overload_settings_read_failed", "account_id", account.ID, "error", err)
+			settings = nil
+		}
+	}
+	if settings == nil {
+		fallback := 10 * time.Minute
+		if s.cfg != nil && s.cfg.RateLimit.OverloadCooldownMinutes > 0 {
+			fallback = time.Duration(s.cfg.RateLimit.OverloadCooldownMinutes) * time.Minute
+		}
+		settings = &OverloadCooldownSettings{Enabled: true, CooldownMinutes: int(fallback / time.Minute)}
+	}
+	if !settings.Enabled {
+		slog.Info("account_529_ignored", "account_id", account.ID, "reason", "overload_cooldown_disabled")
+		return false
+	}
+	fallback := time.Duration(settings.CooldownMinutes) * time.Minute
+	if fallback <= 0 {
+		fallback = 10 * time.Minute
+	}
+	now := time.Now()
+	until, source := openAIOverloadCooldownUntil(now, headers, responseBody, fallback)
+	if !until.After(now) {
+		return false
+	}
+	s.notifyAccountSchedulingBlocked(account, until, "529")
+	if err := s.accountRepo.SetOverloaded(ctx, account.ID, until); err != nil {
+		slog.Warn("overload_set_failed", "account_id", account.ID, "error", err)
+		return false
+	}
+	slog.Info("account_overloaded", "account_id", account.ID, "until", until, "source", source)
+	return true
 }
 
 // handle529 处理529过载错误
