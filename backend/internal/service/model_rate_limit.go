@@ -180,6 +180,17 @@ func antigravityModelRateLimitKeys(account *Account, model string) []string {
 	return keys
 }
 
+// antigravityGeneric429RateLimitKeys scopes unstructured fallback errors to
+// the final exact model. Keep the established Pro Argon pool separate; smart
+// structured-quota writes and all legacy read keys retain their existing policy.
+func antigravityGeneric429RateLimitKeys(account *Account, model string) []string {
+	keys := antigravityModelRateLimitKeys(account, model)
+	if len(keys) > 1 && keys[1] == antigravityGeminiModelRateLimitKey {
+		return keys[:1]
+	}
+	return keys
+}
+
 func isAntigravityGeminiImageModel(model string) bool {
 	normalized := normalizeAntigravityModelName(model)
 	return strings.HasPrefix(normalized, "gemini-") && strings.Contains(normalized, "-image")

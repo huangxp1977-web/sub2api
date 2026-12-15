@@ -1022,6 +1022,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			OutputTokens:             agUsage.OutputTokens,
 			CacheCreationInputTokens: agUsage.CacheCreationInputTokens,
 			CacheReadInputTokens:     agUsage.CacheReadInputTokens,
+			ImageOutputTokens:        agUsage.ImageOutputTokens,
 		}
 	}
 
@@ -1153,6 +1154,7 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			// Inspect the terminal failure before ProcessLine can emit tool_use or
 			// synthesize message_stop. A committed stream must never be replayed.
 			if malformedAntigravitySSELine(ev.line) {
+				processor.ConsumeUsageLine(ev.line)
 				if c.Writer.Written() || IsResponseCommitted(c) {
 					sendErrorEvent("malformed_function_call")
 					MarkResponseCommitted(c)
@@ -1162,6 +1164,12 @@ func (s *AntigravityGatewayService) handleClaudeStreamingResponse(c *gin.Context
 			}
 			// 处理 SSE 行，转换为 Claude 格式
 			claudeEvents := processor.ProcessLine(strings.TrimRight(ev.line, "\r\n"))
+			if err := processor.Err(); err != nil {
+				// Never replay an abnormal signature stream or flush its prefix.
+				sendErrorEvent("pending_text_signature_limit")
+				MarkResponseCommitted(c)
+				return &antigravityStreamResult{usage: finishUsage(), firstTokenMs: firstTokenMs, clientDisconnect: cw.Disconnected()}, err
+			}
 			if len(claudeEvents) > 0 {
 				if firstTokenMs == nil {
 					ms := int(time.Since(startTime).Milliseconds())

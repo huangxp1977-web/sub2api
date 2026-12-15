@@ -897,6 +897,22 @@ func (s *AntigravityGatewayService) setAntigravityModelRateLimits(ctx context.Co
 	return success
 }
 
+// setAntigravityGeneric429RateLimits is used only after smart quota parsing
+// declined the error. Do not infer a shared Gemini pool from a generic 429.
+func (s *AntigravityGatewayService) setAntigravityGeneric429RateLimits(ctx context.Context, account *Account, model, prefix string, resetAt time.Time) bool {
+	if account == nil || s.accountRepo == nil {
+		return false
+	}
+	success := false
+	for _, key := range antigravityGeneric429RateLimitKeys(account, model) {
+		if setModelRateLimitByModelName(ctx, s.accountRepo, account.ID, key, prefix, 429, resetAt, false) {
+			s.updateAccountModelRateLimitInCache(ctx, account, key, resetAt)
+			success = true
+		}
+	}
+	return success
+}
+
 func (s *AntigravityGatewayService) clearStickySession(ctx context.Context, groupID int64, sessionHash string) {
 	if s == nil || s.cache == nil || strings.TrimSpace(sessionHash) == "" {
 		return
@@ -1248,7 +1264,7 @@ func (s *AntigravityGatewayService) handleUpstreamError(
 		}
 		if modelKey != "" {
 			ra := s.resolveResetTime(resetAt, defaultDur)
-			if !s.setAntigravityModelRateLimits(ctx, s.accountRepo, account, modelKey, prefix, statusCode, ra, false) {
+			if !s.setAntigravityGeneric429RateLimits(ctx, account, modelKey, prefix, ra) {
 				logger.LegacyPrintf("service.antigravity_gateway", "%s status=429 model_rate_limit_set_failed model=%s", prefix, modelKey)
 			} else {
 				logger.LegacyPrintf("service.antigravity_gateway", "%s status=429 model_rate_limited model=%s account=%d reset_at=%v reset_in=%v",

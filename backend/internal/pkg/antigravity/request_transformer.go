@@ -515,6 +515,20 @@ func buildParts(content json.RawMessage, toolIDToName map[string]string, allowDu
 
 	var toolMediaParts []GeminiPart
 	for _, block := range blocks {
+		// CPA uses this exact marker for public Codex commentary, not an
+		// upstream thought signature. Preserve commentary as ordinary text;
+		// never send the marker to Google's TYPE_BYTES signature field.
+		if block.Signature == "cpa:commentary:v1" {
+			if block.Type == "thinking" {
+				if strings.TrimSpace(block.Thinking) != "" {
+					parts = append(parts, GeminiPart{Text: block.Thinking})
+				}
+				continue
+			}
+			// A tool carrying the marker remains a tool; apply the existing
+			// missing-signature policy without changing its ID or arguments.
+			block.Signature = ""
+		}
 		switch block.Type {
 		case "text":
 			if block.Text != "(no content)" && strings.TrimSpace(block.Text) != "" {

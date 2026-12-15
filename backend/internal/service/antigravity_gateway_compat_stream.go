@@ -143,6 +143,10 @@ func newAntigravityCompatStreamSession(
 
 func (s *antigravityCompatStreamSession) consume(line string) {
 	claudeEvents := s.processor.ProcessLine(strings.TrimRight(line, "\r\n"))
+	if s.processor.Err() != nil {
+		s.pendingEvents = nil
+		return
+	}
 	if len(claudeEvents) == 0 {
 		return
 	}
@@ -167,6 +171,11 @@ func (s *antigravityCompatStreamSession) writePreContentKeepalive(now time.Time)
 func (s *antigravityCompatStreamSession) finish() (*antigravityStreamResult, error) {
 	finalEvents, usage := s.processor.Finish()
 	mergeAntigravityCompatUsage(s.usage, usage)
+	if err := s.processor.Err(); err != nil {
+		s.pendingEvents = nil
+		s.adapter.WriteError(s.writer, "pending_text_signature_limit")
+		return s.result(s.writer.Disconnected()), err
+	}
 	s.consumeClaudeEvents(finalEvents)
 	if !s.hasMeaningfulData() && !s.writer.Disconnected() {
 		if s.preContentKeepaliveSent {
@@ -358,6 +367,7 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithKeepaliveIn
 			resetAntigravityCompatTimer(timeoutTimer, timeout)
 			s.observeAntigravityGeminiSSELine(c, event.line)
 			if malformedAntigravitySSELine(event.line) {
+				session.processor.ConsumeUsageLine(event.line)
 				if c.Writer.Written() || IsResponseCommitted(c) {
 					writeAntigravityCompatStreamError(c, adapter, writer, "malformed_function_call")
 					return session.collectResult(writer.Disconnected()), antigravity.ErrMalformedFunctionCall
@@ -365,6 +375,12 @@ func (s *AntigravityGatewayService) handleAntigravityCompatStreamWithKeepaliveIn
 				return nil, antigravityMalformedRecoveryError(c)
 			}
 			session.consume(event.line)
+			if err := session.processor.Err(); err != nil {
+				// Commit the protocol error even before content; this is not an
+				// empty stream and must not enter malformed recovery/failover.
+				writeAntigravityCompatStreamError(c, adapter, writer, "pending_text_signature_limit")
+				return session.collectResult(writer.Disconnected()), err
+			}
 
 		case <-timeoutCh:
 			if writer.Disconnected() {
