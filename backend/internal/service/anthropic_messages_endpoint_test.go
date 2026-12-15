@@ -7,6 +7,25 @@ import (
 	"testing"
 )
 
+func TestBuildClaudeSupplyAnthropicMessagesURL(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		baseURL string
+		want    string
+	}{
+		{"origin", "https://api.tk1688.com", "https://api.tk1688.com/v1/messages?beta=true"},
+		{"versioned base", "https://api.tk1688.com/v1", "https://api.tk1688.com/v1/messages?beta=true"},
+		{"versioned base with slash", "https://api.tk1688.com/v1/", "https://api.tk1688.com/v1/messages?beta=true"},
+		{"nested versioned base", "https://api.example.com/anthropic/v1", "https://api.example.com/anthropic/v1/messages?beta=true"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := buildClaudeSupplyAnthropicMessagesURL(tt.baseURL); got != tt.want {
+				t.Errorf("buildClaudeSupplyAnthropicMessagesURL(%q) = %q, want %q", tt.baseURL, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestBuildAnthropicMessagesURL(t *testing.T) {
 	const path = "/client/v4/accounts/0123456789abcdef0123456789abcdef/ai"
 	for _, tt := range []struct {

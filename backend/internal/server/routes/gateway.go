@@ -194,7 +194,7 @@ func RegisterGatewayRoutes(
 				h.OpenAIGateway.Messages(c)
 				return
 			}
-			h.Gateway.Messages(c)
+			h.Gateway.CanonicalMessages(c, subscriptionService, h.OpenAIGateway)
 		})
 		// System One carries only JSON text, so it uses the text body limit.
 		gateway.POST("/systemone", textBodyLimit, h.Gateway.SystemOne)

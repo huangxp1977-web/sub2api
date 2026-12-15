@@ -38,7 +38,7 @@ const identityClaimLength = 160
 // Only punctuation may follow a recognized field before unrelated prose.
 const identityClaimTail = ",，、；;：:）)（("
 
-const identityDeveloperAnchor = `(?:我的(?:研发方|开发者|开发商)[\t ]*(?:是|为)|我[\t ]*(?:由|是由)[\t ]*|\bI[\t ]+(?:was|am)[\t ]+(?:developed|created|built)[\t ]+by\b)`
+const identityDeveloperAnchor = `(?:我的(?:研发方|开发者|开发商)[\t ]*(?:是|为)|我[\t ]*(?:由|是由)[\t ]*|\bI[\t ]+(?:was|am)[\t ]+developed[\t ]+by\b)`
 
 var identityClaimStart = regexp.MustCompile(`(?i)` + identityDeveloperAnchor + `|(?:我是|我们是|作为|\bI[\t ]+am\b|\bI['’]m\b)`)
 var identityVendorClaim = regexp.MustCompile(`(?i)^` + identityDeveloperAnchor + `$`)
@@ -51,9 +51,9 @@ var identityDirectGap = regexp.MustCompile(`^[\s　]*(?:是|为|一名|一个|�
 
 // A vendor next to a model is not inherently its developer. Only explicit
 // attribution or an established possessive construction binds those fields.
-var identityAttributionGap = regexp.MustCompile(`(?i)^[\s　]*(?:的|(?:所[\s　]*)?(?:开发|研发|训练|构建)[\s　]*的|旗下的|家的|['’]s|-developed)[\s　]*$`)
-var identityAfterModelDeveloper = regexp.MustCompile(`(?i)^[\s　]*[,，][\s　]*(?:由[\s　]*|(?:developed|created|built)[\t ]+by[\t ]+)`)
-var identityChineseDevelopment = regexp.MustCompile(`^[\s　]*(?:开发|研发|训练|构建)`)
+var identityAttributionGap = regexp.MustCompile(`(?i)^[\s　]*(?:的|(?:所[\s　]*)?(?:开发|研发)[\s　]*的|旗下的|家的|['’]s|-developed)[\s　]*$`)
+var identityAfterModelDeveloper = regexp.MustCompile(`(?i)^[\s　]*[,，][\s　]*(?:由[\s　]*|developed[\t ]+by[\t ]+)`)
+var identityChineseDevelopment = regexp.MustCompile(`^[\s　]*(?:开发|研发)`)
 
 // Ranges are byte offsets relative to the text after the first-person anchor.
 type identityBodyFields struct{ model, vendor []int }

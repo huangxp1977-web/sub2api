@@ -31,6 +31,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
 )
 
@@ -60,6 +61,7 @@ type GatewayHandler struct {
 	maxAccountSwitchesGemini   int
 	cfg                        *config.Config
 	settingService             *service.SettingService
+	reasoningClassifier        *reasoningClassifier
 }
 
 // NewGatewayHandler creates a new GatewayHandler
@@ -83,7 +85,9 @@ func NewGatewayHandler(
 	pingInterval := time.Duration(0)
 	maxAccountSwitches := 10
 	maxAccountSwitchesGemini := 3
+	var classifier *reasoningClassifier
 	if cfg != nil {
+		classifier = newReasoningClassifier(cfg.Gateway)
 		pingInterval = time.Duration(cfg.Concurrency.PingInterval) * time.Second
 		if cfg.Gateway.MaxAccountSwitches > 0 {
 			maxAccountSwitches = cfg.Gateway.MaxAccountSwitches
@@ -117,12 +121,26 @@ func NewGatewayHandler(
 		maxAccountSwitchesGemini:  maxAccountSwitchesGemini,
 		cfg:                       cfg,
 		settingService:            settingService,
+		reasoningClassifier:       classifier,
 	}
 }
 
 // Messages handles Claude API compatible messages endpoint
 // POST /v1/messages
 func (h *GatewayHandler) Messages(c *gin.Context) {
+	h.messages(c, false, nil, nil)
+}
+
+// CanonicalMessages is called only by the registered POST /v1/messages route.
+func (h *GatewayHandler) CanonicalMessages(c *gin.Context, subscriptions *service.SubscriptionService, openAIHandler *OpenAIGatewayHandler) {
+	h.messages(c, true, subscriptions, openAIHandler)
+}
+
+func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions *service.SubscriptionService, openAIHandler *OpenAIGatewayHandler) {
+	identityTrace := identityIntakeTrace{reason: "permission_ineligible", supply: "not_checked"}
+	if canonical {
+		defer identityTrace.log(c)
+	}
 	// 从context获取apiKey和user（ApiKeyAuth中间件已设置）
 	apiKey, ok := middleware2.GetAPIKeyFromContext(c)
 	if !ok {
@@ -144,6 +162,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	)
 	defer h.maybeLogCompatibilityFallbackMetrics(reqLog)
 
+	identityTrace.reason = "structure_ineligible"
 	// 读取请求体
 	body, err := readLenientJSONRequestBodyWithPrealloc(c.Request, h.cfg)
 	if err != nil {
@@ -162,6 +181,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	setOpsRequestContext(c, "", false)
 
+	publicModel := clientRequestedModel(c, gjson.GetBytes(body, "model").Str)
+	// The identity handback names the model this request asked for, never the
+	// model the fallback route happened to execute.
+	requestedModel := strings.TrimSpace(gjson.GetBytes(body, "model").Str)
 	bodyRef := service.NewRequestBodyRef(body)
 	parsedReq, err := service.ParseGatewayRequest(bodyRef, domain.PlatformAnthropic)
 	if err != nil {
@@ -172,6 +195,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	body = parsedReq.Body.Bytes()
 	reqModel := parsedReq.Model
 	reqStream := parsedReq.Stream
+	identityTrace.reason = "permission_ineligible"
 	bindRequestedReasoningEffort(c, body, reqModel)
 	ensureCompositeTargetPlatform(c, apiKey, reqModel)
 	if policyBody, changed, err := applyAnthropicReasoningEffortPolicyForRequest(c, apiKey, body); err != nil {
@@ -188,6 +212,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		reqStream = parsedReq.Stream
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
+
+	if canonical && h.openAIGatewayService != nil && apiKey.GroupID != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformAnthropic {
+		c.Request = c.Request.WithContext(service.WithOpenAIAnthropicMessagesScheduling(c.Request.Context(), *apiKey.GroupID))
+	}
 
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
@@ -218,10 +246,12 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	// 验证 model 必填
 	if reqModel == "" {
+		identityTrace.reason = "model_or_channel_ineligible"
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return
 	}
 	if !compositeTargetPlatformResolved(c, apiKey, reqModel) {
+		identityTrace.reason = "model_or_channel_ineligible"
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by composite groups")
 		return
 	}
@@ -273,18 +303,146 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
-	if err != nil {
-		reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
-		status, code, message, retryAfter := billingErrorDetails(err)
-		if retryAfter > 0 {
-			c.Header("Retry-After", strconv.Itoa(retryAfter))
+	var routeTrace *claudeRouteTrace
+	if canonical && service.IsExactClaudeSupplyModel(publicModel) {
+		routeTrace = &claudeRouteTrace{route: "ordinary", reason: "not_evaluated"}
+		defer routeTrace.log(c, reqLog, publicModel)
+	}
+
+	// SVG uses the normal admission above, but not the ordinary forwarding reservation.
+	if canonical && h.cfg != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformAnthropic && apiKey.GroupID != nil &&
+		!apiKey.Group.ClaudeCodeOnly && !apiKey.Group.RequireOAuthOnly && !apiKey.Group.RequirePrivacySet && !apiKey.Group.ProfitControlEnabled {
+		_, forced := middleware2.GetForcePlatformFromContext(c)
+		_, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context())
+		target := reqModel
+		if channelMapping.Mapped {
+			target = channelMapping.MappedModel
 		}
-		h.handleStreamingAwareError(c, status, code, message, streamStarted)
+		if !forced && !resolved && strings.HasPrefix(target, "claude-") {
+			if svgBody := rebuildGatewaySVGBody(body, target); svgBody != nil {
+				identityTrace.reason = "prior_svg_path"
+				clientIP := ip.GetSecurityClientIP(c, h.cfg.TrustForwardedIPForAPIKeyACL())
+				selector, transports := h.gatewayService.NewSVGSupply(h.apiKeyService, subscriptions, h.billingCacheService, apiKey, clientIP, subscription, svgBody, reqModel)
+				if selector == nil {
+					routeTrace.note("svg", "supply_setup_unavailable")
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Claude supply is unavailable", streamStarted)
+					return
+				}
+				req := service.ClaudeSupplyRequest{APIKeyID: apiKey.ID, UserID: subject.UserID, GroupID: *apiKey.GroupID, TargetModel: target, Purpose: service.ClaudeSupplySVGPurpose}
+				svgSupply := &gatewayMessagesClaudeSupply{selector: selector, newTransports: func([]byte) service.ClaudeSupplyTransports { return transports(svgBody) }, trace: routeTrace}
+				routeTrace.note("svg", "selected_for_dispatch")
+				if h.handleMessagesClaudeSupply(c, svgSupply, apiKey, req, body, reqStream, streamStarted, reqModel, channelMapping, subscription, pricingAt, publicModel) {
+					return
+				}
+			}
+		}
+	}
+
+	identityTrace.reason = "permission_ineligible"
+	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
+	if apiKey.Group == nil || !apiKey.Group.IsSubscriptionType() {
+		inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
+		if err != nil {
+			reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
+			status, code, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.handleStreamingAwareError(c, status, code, message, streamStarted)
+			return
+		}
+		defer inflightRelease()
+	}
+
+	// No selector or fallback may add output to an already committed response.
+	if canonical && service.IsResponseCommitted(c) {
 		return
 	}
-	defer inflightRelease()
+
+	var identityText, identityTarget string
+	if canonical {
+		switch {
+		case h.cfg == nil:
+			identityTrace.reason = "classifier_not_configured"
+		case apiKey.Group == nil || apiKey.Group.Platform != service.PlatformAnthropic || apiKey.GroupID == nil || *apiKey.GroupID != apiKey.Group.ID ||
+			apiKey.Group.ClaudeCodeOnly || apiKey.Group.RequireOAuthOnly || apiKey.Group.RequirePrivacySet || apiKey.Group.ProfitControlEnabled:
+			identityTrace.reason = "permission_ineligible"
+		default:
+			identityTrace.reason = "structure_ineligible"
+			if text, valid := identityIntakeText(parsedReq); valid {
+				_, forced := middleware2.GetForcePlatformFromContext(c)
+				_, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context())
+				target := service.ClaudeIdentitySupplyTarget(reqModel, channelMapping)
+				identityTrace.reason = "model_or_channel_ineligible"
+				if !forced && !resolved && target != "" {
+					identityTrace.reason = "classifier_not_configured"
+					if h.gatewayService.HasIdentityClassificationTransport() || h.openAIGatewayService.HasCodexIdentityClassificationTransport() {
+						identityText, identityTarget = strings.TrimSpace(text), target
+						identityTrace.reason = "classifier_route_unavailable"
+					}
+				}
+			}
+		}
+	}
+	// Keep ordinary-inventory-independent reasoning, but give identity the
+	// first decision whenever this request has an eligible classifier.
+	reasoningChecked := false
+	prepareReasoning := func() (*gatewayMessagesClaudeSupply, *service.ClaudeSupplyRequest) {
+		if reasoningChecked {
+			return nil, nil
+		}
+		reasoningChecked = true
+		var supply *gatewayMessagesClaudeSupply
+		var supplyRequest *service.ClaudeSupplyRequest
+		switch {
+		case !canonical || h.cfg == nil || h.cfg.RunMode == config.RunModeSimple:
+			routeTrace.skip("entrypoint_ineligible")
+		case h.reasoningClassifier == nil:
+			routeTrace.skip("classifier_disabled")
+		case apiKey.Group == nil || apiKey.Group.Platform != service.PlatformAnthropic || apiKey.GroupID == nil ||
+			apiKey.Group.ClaudeCodeOnly || apiKey.Group.RequireOAuthOnly || apiKey.Group.RequirePrivacySet || apiKey.Group.ProfitControlEnabled:
+			routeTrace.skip("group_ineligible")
+		case publicModel != reqModel || !service.IsExactClaudeSupplyModel(reqModel) ||
+			(channelMapping.Mapped && channelMapping.MappedModel != reqModel) ||
+			(apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(reqModel)):
+			routeTrace.skip("model_or_mapping_ineligible")
+		default:
+			ctx := c.Request.Context()
+			_, forced := middleware2.GetForcePlatformFromContext(c)
+			_, resolved := service.ResolvedTargetPlatformFromContext(ctx)
+			if forced || resolved {
+				routeTrace.skip("platform_preselected")
+			} else if text, reasoningBody, reason := buildReasoningBodyWithReason(body, reqModel); reasoningBody == nil {
+				routeTrace.skip(reason)
+			} else {
+				clientIP := ip.GetSecurityClientIP(c, h.cfg.TrustForwardedIPForAPIKeyACL())
+				selector, transports := h.gatewayService.NewReasoningSupply(h.apiKeyService, subscriptions, h.billingCacheService, apiKey, clientIP, subscription, reasoningBody, reqModel)
+				switch {
+				case selector == nil:
+					routeTrace.skip("supply_setup_unavailable")
+				case !h.gatewayService.ClaudeReasoningModelAllowed(ctx, *apiKey.GroupID, reqModel):
+					routeTrace.skip("channel_model_not_allowed")
+				default:
+					reason := h.reasoningClassifier.classifyRoute(ctx, text)
+					if reason == "classifier_direct_answer" {
+						supplyRequest = &service.ClaudeSupplyRequest{APIKeyID: apiKey.ID, UserID: subject.UserID, GroupID: *apiKey.GroupID, TargetModel: reqModel, Purpose: service.ClaudeSupplyIdentityPurpose}
+						supply = &gatewayMessagesClaudeSupply{selector: selector, newTransports: func([]byte) service.ClaudeSupplyTransports { return transports(reasoningBody) }, reasoning: true, trace: routeTrace}
+						routeTrace.note("reasoning", "selected_for_dispatch")
+					} else {
+						routeTrace.skip(reason)
+					}
+				}
+			}
+		}
+		return supply, supplyRequest
+	}
+	dispatchSupply := func(supply *gatewayMessagesClaudeSupply, request *service.ClaudeSupplyRequest) bool {
+		return request != nil && h.handleMessagesClaudeSupply(c, supply, apiKey, *request, body, reqStream, streamStarted, reqModel, channelMapping, subscription, pricingAt, publicModel)
+	}
+	if identityText == "" && dispatchSupply(prepareReasoning()) {
+		return
+	}
+	identityChecked := false
 
 	// 设置请求所属分组 ID（用于渠道级功能判断，如 WebSearch 模拟）
 	parsedReq.GroupID = apiKey.GroupID
@@ -392,6 +550,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			routeTrace.observeForward("")
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// 检查请求拦截（预热请求、SUGGESTION MODE等）
@@ -512,6 +671,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				)
 			} else {
 				result, err = h.geminiCompatService.Forward(requestCtx, c, account, body)
+			}
+			routeTrace.observeForward("")
+			if result != nil {
+				routeTrace.observeForward(result.UpstreamModel)
 			}
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()
@@ -635,8 +798,10 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 
 	currentAPIKey := apiKey
 	currentSubscription := subscription
+	var hostingObservation service.HostingUsageObservation
+	hostingObservationFrozen := false
 	var fallbackGroupID *int64
-	if apiKey.Group != nil {
+	if apiKey.Group != nil && !apiKey.Group.IsSubscriptionType() {
 		fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
 	}
 	fallbackUsed := false
@@ -682,6 +847,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			)
 			selection, err := h.gatewayService.SelectAccountWithLoadAwareness(c.Request.Context(), currentAPIKey.GroupID, sessionKey, reqModel, fs.FailedAccountIDs, parsedReq.MetadataUserID, subject.UserID)
 			if err != nil {
+				if len(fs.FailedAccountIDs) == 0 && !identityChecked && !failoverClientGone(c) && dispatchSupply(prepareReasoning()) {
+					return
+				}
 				if failoverClientGone(c) {
 					reqLog.Info("gateway.account_select_aborted_client_disconnected", zap.Error(err))
 					return
@@ -725,6 +893,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				}
 			}
 			account := selection.Account
+			routeTrace.observeForward("")
 			setOpsSelectedAccount(c, account.ID, account.Platform)
 
 			// [DEBUG-STICKY] 打印账号选择结果
@@ -825,7 +994,34 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				continue
 			}
 			account = latest
-			selection.Account = latest
+			var bridgeTarget service.OpenAIAnthropicMessagesTarget
+			bridgeGroupID := selection.OpenAIAnthropicMessagesGroupID
+			if bridgeGroupID > 0 {
+				var fresh *service.Account
+				if currentAPIKey.GroupID != nil && *currentAPIKey.GroupID == bridgeGroupID && h.openAIGatewayService != nil {
+					fresh, _ = h.gatewayService.RecheckOpenAIAnthropicMessagesAccount(c.Request.Context(), bridgeGroupID, account.ID)
+				}
+				bridgeModel := reqModel
+				if channelMapping.Mapped {
+					bridgeModel = channelMapping.MappedModel
+				}
+				allowed := false
+				if fresh != nil {
+					bridgeTarget, allowed = h.gatewayService.ApproveOpenAIAnthropicMessagesTarget(c.Request.Context(), fresh, *currentAPIKey.GroupID, bridgeModel)
+					allowed = allowed && h.openAIGatewayService.AllowsOpenAIAnthropicMessagesTarget(c.Request.Context(), fresh, bridgeTarget)
+				}
+				if !allowed {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					h.gatewayService.ReleaseAccountSession(context.Background(), account, sessionKey)
+					delete(sessionSlotAccounts, account.ID)
+					fs.FailedAccountIDs[account.ID] = struct{}{}
+					continue
+				}
+				account = fresh
+			}
+			selection.Account = account
 			// 记录本请求注册过会话槽的账号（profit 准入后账号已定）
 			sessionSlotAccounts[account.ID] = account
 			// 等待路径保持既有 eager 绑定（无门时 helper 直接绑定）；调度器已
@@ -837,6 +1033,65 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			}
 			// 账号槽位/等待计数需要在超时或断开时安全回收
 			accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+
+			if !identityChecked && identityText != "" && !service.IsResponseCommitted(c) &&
+				(!c.Writer.Written() || (reqStream && streamStarted && gatewayStreamHasOnlyHeartbeats(c))) {
+				identityChecked = true
+				var label, reason string
+				if bridgeGroupID > 0 {
+					bridgeCtx := bridgeTarget.WithContext(c.Request.Context())
+					label, reason = h.openAIGatewayService.ClassifyIdentityOnSelectedCodexLine(bridgeCtx, account, body, identityClassifierInstruction, identityText, &identityTrace.classification)
+				} else {
+					label, reason = h.gatewayService.ClassifyIdentityOnSelectedLine(c.Request.Context(), account, apiKey.Group, parsedReq, channelMapping, identityClassifierInstruction, identityText, c.GetHeader("anthropic-beta"), &identityTrace.classification)
+				}
+				identityTrace.reason = identityClassificationDecision(label, reason)
+				var nextSupply *gatewayMessagesClaudeSupply
+				var nextRequest *service.ClaudeSupplyRequest
+				if identityTrace.reason == "direct_identity" || identityTrace.reason == "possible_identity" {
+					reasoningChecked = true
+					clientIP := ip.GetSecurityClientIP(c, h.cfg.TrustForwardedIPForAPIKeyACL())
+					selector, transports := h.gatewayService.NewAutomaticIdentitySupply(h.apiKeyService, subscriptions, h.billingCacheService, apiKey, clientIP, subscription, body, reqModel)
+					probe := minimalIdentityProbe(parsedReq, identityTarget, reqStream)
+					if selector == nil || probe == nil {
+						if accountReleaseFunc != nil {
+							accountReleaseFunc()
+						}
+						identityTrace.supply = "supply_unknown"
+						routeTrace.note("identity", "supply_setup_unavailable")
+						h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Claude supply is unavailable", streamStarted)
+						return
+					}
+					nextRequest = &service.ClaudeSupplyRequest{APIKeyID: apiKey.ID, UserID: subject.UserID, GroupID: *apiKey.GroupID, TargetModel: identityTarget, Purpose: service.ClaudeSupplyIdentityPurpose}
+					nextSupply = &gatewayMessagesClaudeSupply{selector: selector, newTransports: func([]byte) service.ClaudeSupplyTransports { return transports(probe) }, trace: routeTrace, identityTrace: &identityTrace}
+					routeTrace.note("identity", "selected_for_dispatch")
+				} else if !failoverClientGone(c) {
+					nextSupply, nextRequest = prepareReasoning()
+				}
+				if failoverClientGone(c) {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					return
+				}
+				if nextRequest != nil {
+					if accountReleaseFunc != nil {
+						accountReleaseFunc()
+					}
+					if dispatchSupply(nextSupply, nextRequest) {
+						return
+					}
+					// After the selected branch accepts confirmed empty, resume the
+					// same account without restarting the scheduler or ingress. For
+					// identity the existing third-step marker selects the dedicated
+					// disaster response writer below.
+					release, err := h.concurrencyHelper.AcquireAccountSlotWithWait(c, account.ID, account.Concurrency, reqStream, &streamStarted)
+					if err != nil {
+						h.handleConcurrencyError(c, err, "account", streamStarted)
+						return
+					}
+					accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), release)
+				}
+			}
 
 			// ===== 用户消息串行队列 START =====
 			var queueRelease func()
@@ -915,12 +1170,50 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 			if fs.ForceCacheBilling {
 				requestCtx = service.WithForceCacheBilling(requestCtx)
 			}
+			if !hostingObservationFrozen {
+				hostingObservationFrozen = true
+				if platform == service.PlatformAnthropic || platform == service.PlatformAntigravity {
+					hostingObservation = h.gatewayService.FreezeHostingUsageObservation(c.Request.Context(), subject.UserID, currentAPIKey, currentSubscription, account.ID)
+				}
+			}
+			// Snapshot the actual dispatch inputs for the common usage task.
+			dispatchAPIKey, dispatchSubscription := currentAPIKey, currentSubscription
+			hostingObservation = hostingObservation.ForDispatch(subject.UserID, dispatchAPIKey, dispatchSubscription)
 			// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
 			writerSizeBeforeForward := c.Writer.Size()
-			if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
+			var openAIResult *service.OpenAIForwardResult
+			var identityWriter *identityBodyWriter
+			if c.GetBool(identityBodyHandback) && (requestedModel != "" || publicModel != "") {
+				displayModel := requestedModel
+				if displayModel == "" {
+					displayModel = publicModel
+				}
+				identityWriter = &identityBodyWriter{ResponseWriter: c.Writer, model: displayModel, stream: reqStream}
+				c.Writer = identityWriter
+			}
+			if bridgeGroupID > 0 {
+				bridgeCtx := bridgeTarget.WithContext(context.WithValue(requestCtx, ctxkey.RequestedPublicModel, publicModel))
+				openAIResult, err = h.openAIGatewayService.ForwardAsAnthropic(bridgeCtx, c, account, attemptBody, "", "")
+				if openAIHandler != nil && service.GetOpsCyberPolicy(c) != nil {
+					openAIHandler.recordCyberPolicyIfMarked(c, dispatchAPIKey, account, dispatchSubscription, reqModel,
+						err != nil && openAIResult == nil, attemptBody, clientRequestedUsageFields(c, channelMapping, reqModel, ""), service.HashUsageRequestPayload(attemptBody))
+				}
+			} else if account.Platform == service.PlatformAntigravity && account.Type != service.AccountTypeAPIKey {
 				result, err = h.antigravityGatewayService.Forward(requestCtx, c, account, attemptBody, hasBoundSession)
 			} else {
-				result, err = h.gatewayService.Forward(requestCtx, c, account, attemptParsedReq)
+				result, err = h.gatewayService.ForwardMessages(requestCtx, c, account, attemptParsedReq, publicModel)
+			}
+			routeTrace.observeForward("")
+			if openAIResult != nil {
+				routeTrace.observeForward(openAIResult.UpstreamModel)
+			} else if result != nil {
+				routeTrace.observeForward(result.UpstreamModel)
+			}
+			if identityWriter != nil {
+				c.Writer = identityWriter.ResponseWriter
+				if err := identityWriter.finish(-1, 0); err != nil {
+					reqLog.Debug("identity body client write failed", zap.Error(err))
+				}
 			}
 
 			// 兜底释放串行锁（正常情况已通过回调提前释放）
@@ -944,6 +1237,26 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				requestPayloadHash := service.HashUsageRequestPayload(attemptParsedReq.Body.Bytes())
 				inboundEndpoint := GetInboundEndpoint(c)
 				upstreamEndpoint := GetUpstreamEndpoint(c, account.Platform)
+				if openAIResult != nil {
+					stampOpenAIRequestedReasoningEffort(openAIResult, c)
+					input := service.OpenAIRecordUsageInput{
+						Result: openAIResult, APIKey: dispatchAPIKey, User: dispatchAPIKey.User, Account: account,
+						Subscription: dispatchSubscription, InboundEndpoint: inboundEndpoint,
+						UpstreamEndpoint: resolveOpenAIUpstreamEndpoint(c, account, openAIResult),
+						UserAgent:        userAgent, IPAddress: clientIP, RequestPayloadHash: requestPayloadHash,
+						APIKeyService: h.apiKeyService, QuotaPlatform: service.QuotaPlatform(c.Request.Context(), dispatchAPIKey),
+						SessionID: service.ExtractClientSessionID(c), PricingAt: pricingAt,
+						CyberBlocked:       service.GetOpsCyberPolicy(c) != nil,
+						ChannelUsageFields: clientRequestedUsageFields(c, channelMapping, reqModel, openAIResult.UpstreamModel),
+					}
+					parent := hostingObservation.WithContext(c.Request.Context())
+					h.submitUsageRecordTask(parent, service.BindHostingUsageObservation(parent, func(ctx context.Context) {
+						if err := h.openAIGatewayService.RecordUsage(ctx, &input); err != nil {
+							reqLog.Error("gateway.openai_messages_record_usage_failed", zap.Int64("account_id", account.ID), zap.Error(err))
+						}
+					}))
+					return
+				}
 
 				stampForwardRequestedReasoningEffort(result, service.NormalizeClaudeOutputEffort(attemptParsedReq.OutputEffort))
 				if result.ReasoningEffort == nil {
@@ -961,17 +1274,18 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// 使用量记录通过有界 worker 池提交，避免请求热路径创建无界 goroutine。
 				// ForceCacheBilling 提前拍成标量，避免 worker 闭包保活 failover 状态里的响应体。
 				forceCacheBilling := fs.ForceCacheBilling
-				quotaPlatform := service.QuotaPlatform(c.Request.Context(), currentAPIKey)
+				quotaPlatform := service.QuotaPlatform(c.Request.Context(), dispatchAPIKey)
 				sessionID := service.ExtractClientSessionID(c)
 				channelUsageFields := clientRequestedUsageFields(c, channelMapping, reqModel, result.UpstreamModel)
-				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				parent := hostingObservation.WithContext(c.Request.Context())
+				h.submitUsageRecordTask(parent, service.BindHostingUsageObservation(parent, func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 						Result:             result,
 						QuotaPlatform:      quotaPlatform,
-						APIKey:             currentAPIKey,
-						User:               currentAPIKey.User,
+						APIKey:             dispatchAPIKey,
+						User:               dispatchAPIKey.User,
 						Account:            account,
-						Subscription:       currentSubscription,
+						Subscription:       dispatchSubscription,
 						PricingAt:          pricingAt,
 						InboundEndpoint:    inboundEndpoint,
 						UpstreamEndpoint:   upstreamEndpoint,
@@ -986,13 +1300,13 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						logger.L().With(
 							zap.String("component", "handler.gateway.messages"),
 							zap.Int64("user_id", subject.UserID),
-							zap.Int64("api_key_id", currentAPIKey.ID),
-							zap.Any("group_id", currentAPIKey.GroupID),
+							zap.Int64("api_key_id", dispatchAPIKey.ID),
+							zap.Any("group_id", dispatchAPIKey.GroupID),
 							zap.String("model", reqModel),
 							zap.Int64("account_id", account.ID),
 						).Error("gateway.record_usage_failed", zap.Error(err))
 					}
-				})
+				}))
 			}
 
 			if err != nil {
@@ -1019,7 +1333,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							return
 						}
 						if fallbackGroup.Platform != service.PlatformAnthropic ||
-							fallbackGroup.SubscriptionType == service.SubscriptionTypeSubscription ||
+							fallbackGroup.IsSubscriptionType() ||
 							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
 							reqLog.Warn("gateway.fallback_group_invalid",
 								zap.Int64("fallback_group_id", fallbackGroup.ID),
@@ -1077,7 +1391,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						return
 					}
 				}
-				upstreamErrorAlreadyCommunicated := gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				upstreamErrorAlreadyCommunicated := service.GatewayStreamTerminalErrorSent(c) ||
+					gatewayForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
 					wroteFallback = h.ensureForwardErrorResponse(c, streamStarted)
@@ -1104,7 +1419,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				// Forward 与错误一起返回的部分结果：流中断前上游已计量的 usage 照常入账，
 				// 避免上游已产生消耗的请求完全漏记（#5148）。failover 错误恒定 result=nil，
 				// 不会走到这里重复计费。
-				if result != nil {
+				if result != nil || openAIResult != nil {
 					submitForwardUsage(result)
 					// 上游已接受并计量本次会话（流中断），会话槽保持既有语义
 					upstreamServedSession = true

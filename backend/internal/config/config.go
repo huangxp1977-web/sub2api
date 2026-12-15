@@ -1049,6 +1049,9 @@ const (
 
 // GatewayConfig API网关相关配置
 type GatewayConfig struct {
+	// Both must be set to enable the local Claude task classifier.
+	ReasoningClassifierURL   string `mapstructure:"reasoning_classifier_url"`
+	ReasoningClassifierModel string `mapstructure:"reasoning_classifier_model"`
 	// MinOutputTokens is the minimum max_output_tokens used when
 	// converting Chat Completions or Anthropic requests to Responses.
 	MinOutputTokens int `mapstructure:"min_output_tokens"`
@@ -2530,6 +2533,8 @@ func setDefaults() {
 	viper.SetDefault("gateway.max_account_switches_gemini", 3)
 	viper.SetDefault("gateway.max_same_account_retries_gemini", 4)
 	viper.SetDefault("gateway.force_codex_cli", false)
+	viper.SetDefault("gateway.reasoning_classifier_url", "")
+	viper.SetDefault("gateway.reasoning_classifier_model", "")
 	viper.SetDefault("gateway.disable_codex_identity_enforcement", false)
 	viper.SetDefault("gateway.disable_codex_originator_normalization", false)
 	viper.SetDefault("gateway.codex_image_generation_bridge_enabled", false)
@@ -2750,6 +2755,8 @@ func setDefaults() {
 // environment. Any subsystem that wants a richer default still applies it after
 // unmarshal, exactly as before.
 func setEnvReachableDefaults() {
+	// Emergency Anthropic admission is intentionally disabled and empty by default.
+	// Register every scalar so AutomaticEnv can populate env-only configurations.
 	viper.SetDefault("gateway.forced_codex_instructions_template_file", "")
 	viper.SetDefault("gateway.session_idle_timeout_minutes", 0)
 	viper.SetDefault("gateway.user_message_queue.mode", "")

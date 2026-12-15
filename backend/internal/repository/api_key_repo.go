@@ -13,6 +13,7 @@ import (
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/ent/apikey"
 	"github.com/Wei-Shaw/sub2api/ent/group"
+	"github.com/Wei-Shaw/sub2api/ent/predicate"
 	"github.com/Wei-Shaw/sub2api/ent/schema/mixins"
 	"github.com/Wei-Shaw/sub2api/ent/user"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -128,8 +129,23 @@ func (r *apiKeyRepository) GetByKey(ctx context.Context, key string) (*service.A
 }
 
 func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*service.APIKey, error) {
-	m, err := r.activeQuery().
-		Where(apikey.KeyEQ(key)).
+	return r.getForAuth(ctx, apikey.KeyEQ(key))
+}
+
+func (r *apiKeyRepository) GetByIDForAuth(ctx context.Context, id int64) (*service.APIKey, error) {
+	return r.getForAuth(ctx, apikey.IDEQ(id))
+}
+
+func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKey) (*service.APIKey, error) {
+	// Ent loads edges separately. Keep the key, group mode and user projection
+	// in one snapshot so concurrent changes cannot mix billing modes.
+	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	client := tx.Client()
+	m, err := client.APIKey.Query().Where(apikey.DeletedAtIsNil(), match).
 		Select(
 			apikey.FieldID,
 			apikey.FieldUserID,
@@ -145,30 +161,6 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 			apikey.FieldRateLimit1d,
 			apikey.FieldRateLimit7d,
 		).
-		WithUser(func(q *dbent.UserQuery) {
-			q.Select(
-				user.FieldID,
-				user.FieldEmail,
-				user.FieldUsername,
-				user.FieldStatus,
-				user.FieldRole,
-				user.FieldBalance,
-				user.FieldConcurrency,
-				user.FieldBalanceNotifyEnabled,
-				user.FieldRestrictPublicGroups,
-				user.FieldBalanceNotifyThresholdType,
-				user.FieldBalanceNotifyThreshold,
-				user.FieldBalanceNotifyExtraEmails,
-				user.FieldTotalRecharged,
-				user.FieldSignupSource,
-				user.FieldLastLoginAt,
-				user.FieldLastActiveAt,
-				user.FieldRpmLimit,
-			)
-			q.WithAllowedGroups(func(gq *dbent.GroupQuery) {
-				gq.Select(group.FieldID)
-			})
-		}).
 		WithGroup(func(q *dbent.GroupQuery) {
 			q.Select(
 				group.FieldID,
@@ -240,6 +232,41 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*se
 		if dbent.IsNotFound(err) {
 			return nil, service.ErrAPIKeyNotFound
 		}
+		return nil, err
+	}
+	cash := m.GroupID == nil || (m.Edges.Group != nil && m.Edges.Group.SubscriptionType == service.SubscriptionTypeStandard)
+	fields := []string{
+		user.FieldID,
+		user.FieldEmail,
+		user.FieldUsername,
+		user.FieldStatus,
+		user.FieldRole,
+		user.FieldConcurrency,
+		user.FieldRestrictPublicGroups,
+		user.FieldSignupSource,
+		user.FieldLastLoginAt,
+		user.FieldLastActiveAt,
+		user.FieldRpmLimit,
+	}
+	if cash && !service.IsSVGSupplyAuthRead(ctx) {
+		fields = append(fields,
+			user.FieldBalance,
+			user.FieldBalanceNotifyEnabled,
+			user.FieldBalanceNotifyThresholdType,
+			user.FieldBalanceNotifyThreshold,
+			user.FieldBalanceNotifyExtraEmails,
+			user.FieldTotalRecharged,
+		)
+	}
+	q := client.User.Query().Where(user.IDEQ(m.UserID)).Select(fields...)
+	q.WithAllowedGroups(func(gq *dbent.GroupQuery) {
+		gq.Select(group.FieldID)
+	})
+	m.Edges.User, err = q.Only(ctx)
+	if err != nil && !dbent.IsNotFound(err) {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return apiKeyEntityToService(m), nil
