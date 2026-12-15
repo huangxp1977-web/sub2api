@@ -40,3 +40,12 @@
 - 020：本地 `custom` 已快进至第 131 轮组件提交；登记输入记录为 `020-maintenance-event.json`，生成清单未手改。现役冻结源码加模块增量的 HOLD 制品和证据校验不变；本轮没找到附批准隔离实例与分类调用级 HTTP/首字节观测的记录，七案未运行，2 秒未调；原回退 `disabled` 不兼容的离线证据仍有效，不以新维护线重绑代替兼容回退。未发真实请求、不合、不推、不部署。
 
 累积代码树受影响回归：`maintenance-combined.log` 七包、567 个具名测试及子例，内层退出 0。原始选择器、逐批源码摘要与原日志存于私有证据目录 `custom-asset-consolidation/t3-132.MXDf6D`；未跑全仓/真实上游。
+
+## 2026-12-15 收口更新（`custom` 已全部吸收剩余独立补丁）
+
+上述遗留项已在 `custom` 分支无损补齐（保留 `custom` 原有五小时限额及 `internal/fulfillment`、`internal/hosting` 域模型，未整树覆盖）：
+- `dd6980cfe`：管理员 `PATCH /api/v1/admin/accounts/:id/claude-supply` 启停、`CreateClaudeSupply` 及 `disabled` 状态兼容读。
+- `35f55c7a2`：OpenAI-in-Anthropic Messages 桥接宿主、S2A-015 过载换号、S2A-018 原生预算、S2A-019 停止词截断及 `sol-disabled-effort`（`thinking.type=disabled → low`），移除被完整版取代的 `anthropic_local_stop_validation.go`。
+- `4ece30041`：Antigravity 流式签名预算、净化器与 generic 429 作用域收口。
+- `b37b189f2`：S2A-013/014/017/020 统一 Claude 供给选择/派发、SVG、纯作答与身份语义分流运行时接线、`GetByIDForAuth` 与 `CanonicalMessages`，移除被完整版取代的 `gateway_identity_intake.go` 与 `gateway_identity_classification_response.go`。
+- 离线回归：`apicompat`、`antigravity`、`repository`、`handler`、`service`、`routes`、`middleware` 受影响套件全绿，且 `CGO_ENABLED=0 go build -tags embed ./cmd/server` 发行构建退出 `0`。
