@@ -53,3 +53,39 @@ func TestClaudeSupplyRebindCASChecksAccountAndExpectedValue(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeSupplyCreateChecksAccountAndInsert(t *testing.T) {
+	const key = "claude_supply_account:4242"
+	now := time.Unix(1200, 0).UTC()
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		want bool
+	}{
+		{"stale_account", -time.Second, false},
+		{"exact_match", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			require.NoError(t, err)
+			defer db.Close()
+			client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+			repo := NewSettingRepository(client).(*settingRepository)
+			mock.ExpectBegin()
+			mock.ExpectQuery(`SELECT .*FROM "accounts" .*FOR UPDATE`).
+				WillReturnRows(sqlmock.NewRows([]string{"id", "updated_at", "proxy_id"}).AddRow(4242, now.Add(tc.age), nil))
+			if tc.want {
+				mock.ExpectQuery(`INSERT INTO "settings"`).
+					WithArgs(key, "next", sqlmock.AnyArg()).
+					WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+				mock.ExpectCommit()
+			} else {
+				mock.ExpectRollback()
+			}
+			ok, err := repo.CreateClaudeSupply(context.Background(), &service.Account{ID: 4242, UpdatedAt: now}, key, "next")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, ok)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}

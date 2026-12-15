@@ -30,10 +30,18 @@ func (r *claudeAdminRepo) GetValue(_ context.Context, key string) (string, error
 	if key == "admin_compliance_acknowledgement:2" {
 		return `{"version":"` + service.AdminComplianceVersion + `"}`, nil
 	}
-	if key != "claude_supply_account:79" {
+	if key != "claude_supply_account:79" || r.raw == "" {
 		return "", service.ErrSettingNotFound
 	}
 	return r.raw, nil
+}
+func (r *claudeAdminRepo) CreateClaudeSupply(_ context.Context, _ *service.Account, key, next string) (bool, error) {
+	if key != "claude_supply_account:79" || r.raw != "" {
+		return false, nil
+	}
+	r.raw = next
+	r.writes++
+	return true, nil
 }
 func (r *claudeAdminRepo) CompareAndSetClaudeSupply(_ context.Context, _ *service.Account, key, want, got string) (bool, error) {
 	if key != "claude_supply_account:79" || want != r.raw {
@@ -42,6 +50,16 @@ func (r *claudeAdminRepo) CompareAndSetClaudeSupply(_ context.Context, _ *servic
 	r.raw = got
 	r.writes++
 	return true, nil
+}
+
+type claudeAdminAudit struct {
+	service.AuditLogRepository
+	logs []*service.AuditLog
+}
+
+func (r *claudeAdminAudit) BatchInsert(_ context.Context, logs []*service.AuditLog) (int64, error) {
+	r.logs = append(r.logs, logs...)
+	return int64(len(logs)), nil
 }
 
 type claudeAdminAccounts struct{ service.AdminService }
@@ -57,6 +75,10 @@ func TestClaudeSupplyRebindRegisteredRoute(t *testing.T) {
 	cfg.JWT.Secret = "fixture only"
 	s := service.NewSettingService(r, cfg)
 	ah := adminhandler.NewAccountHandler(&claudeAdminAccounts{}, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	auditRepo := &claudeAdminAudit{}
+	audit := service.NewAuditLogService(auditRepo, nil)
+	audit.Start()
+	t.Cleanup(audit.Stop)
 	router := gin.New()
 	auth := middleware.AdminAuthMiddleware(func(c *gin.Context) {
 		c.Set(string(middleware.ContextKeyUser), middleware.AuthSubject{UserID: 2})
@@ -71,7 +93,7 @@ func TestClaudeSupplyRebindRegisteredRoute(t *testing.T) {
 		}
 		c.Next()
 	})
-	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: ah}}, auth, func(c *gin.Context) { c.Next() }, step, s, nil)
+	RegisterAdminRoutes(router.Group("/api/v1"), &handler.Handlers{Admin: &handler.AdminHandlers{Account: ah}}, auth, middleware.NewAuditLogMiddleware(audit), step, s, nil)
 	req := func(method, suffix, role, auth, step, body string) *httptest.ResponseRecorder {
 		q := httptest.NewRequest(method, "/api/v1/admin/accounts/79/claude-supply"+suffix, strings.NewReader(body))
 		q.Header.Set("Fixture-Role", role)
@@ -106,4 +128,57 @@ func TestClaudeSupplyRebindRegisteredRoute(t *testing.T) {
 	}
 	require.Equal(t, 1, r.writes)
 	require.Equal(t, 409, req("POST", "/rebind", "admin", "jwt", "yes", valid(3)).Code)
+
+	t.Run("state_is_admin_stepup_protected_and_revisioned", func(t *testing.T) {
+		disable := `{"revision":4,"enabled":false}`
+		require.Equal(t, 403, req("PATCH", "", "user", "jwt", "yes", disable).Code)
+		require.Equal(t, 403, req("PATCH", "", "admin", "admin_api_key", "yes", disable).Code)
+		require.Equal(t, 403, req("PATCH", "", "admin", "jwt", "no", disable).Code)
+		require.Equal(t, 400, req("PATCH", "", "admin", "jwt", "yes", `{"revision":4}`).Code)
+		require.Equal(t, 409, req("PATCH", "", "admin", "jwt", "yes", `{"revision":3,"enabled":false}`).Code)
+		w := req("PATCH", "", "admin", "jwt", "yes", disable)
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"state":"disabled"`)
+		require.Contains(t, w.Body.String(), `"revision":5`)
+		require.Equal(t, 409, req("PATCH", "", "admin", "jwt", "yes", disable).Code)
+		require.Equal(t, 2, r.writes)
+		enable := func(rev int) string {
+			return fmt.Sprintf(`{"revision":%d,"enabled":true,"review_version":%q,"confirm_shared_supply":true}`, rev, st.ReviewVersion)
+		}
+		r.raw = ""
+		w = req("GET", "", "admin", "jwt", "yes", "")
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"state":"absent"`)
+		w = req("PATCH", "", "admin", "jwt", "yes", enable(0))
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), `"state":"enabled"`)
+		require.Contains(t, w.Body.String(), `"revision":1`)
+		require.NotContains(t, r.raw, `"expires_at"`)
+		require.NotContains(t, r.raw, `"purpose"`)
+		require.Equal(t, 409, req("PATCH", "", "admin", "jwt", "yes", enable(0)).Code)
+		require.Equal(t, 3, r.writes)
+		for _, raw := range []string{
+			strings.Replace(r.raw, `"state":"enabled"`, `"state":"revoked"`, 1),
+			strings.TrimSuffix(r.raw, "}") + `,"expires_at":"2020-01-01T00:00:00Z"}`,
+		} {
+			r.raw = raw
+			require.Equal(t, 409, req("PATCH", "", "admin", "jwt", "yes", enable(1)).Code)
+			require.Equal(t, raw, r.raw)
+		}
+		r.raw = `{"account_id":79}`
+		require.Equal(t, 503, req("PATCH", "", "admin", "jwt", "yes", enable(1)).Code)
+		require.Equal(t, 3, r.writes)
+	})
+	audit.Stop()
+	seen := map[bool]bool{}
+	for _, log := range auditRepo.logs {
+		if log.Action != "admin.accounts.claude_supply.set_enabled" || log.StatusCode != 200 {
+			continue
+		}
+		value, ok := log.Extra["enabled"].(bool)
+		require.True(t, ok, "successful enable and disable must be distinguishable in persisted audit")
+		seen[value] = true
+		require.Equal(t, "<credential-bearing body omitted>", log.RequestBody)
+	}
+	require.Len(t, seen, 2)
 }

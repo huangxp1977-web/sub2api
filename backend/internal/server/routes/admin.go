@@ -48,6 +48,7 @@ func RegisterAdminRoutes(
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
 		admin.GET("/accounts/:id/claude-supply", h.Admin.Account.ClaudeSupplyStatus(settingService))
+		admin.PATCH("/accounts/:id/claude-supply", gin.HandlerFunc(stepUpAuth), h.Admin.Account.SetClaudeSupplyEnabled(settingService))
 		admin.POST("/accounts/:id/claude-supply/rebind", gin.HandlerFunc(stepUpAuth), h.Admin.Account.RebindClaudeSupply(settingService))
 
 		// 公告管理

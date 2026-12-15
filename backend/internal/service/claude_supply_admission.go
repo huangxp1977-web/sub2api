@@ -141,7 +141,7 @@ func (s *SettingService) loadClaudeSupplyAccountAdmission(ctx context.Context, a
 	var stored claudeSupplyRecord
 	if json.Unmarshal([]byte(*raw), &stored) != nil || stored.AccountID != accountID || stored.Model != "" ||
 		stored.Revision <= 0 || stored.ApprovedBy <= 0 || stored.ChangedAt == nil ||
-		(stored.State != "enabled" && stored.State != "revoked") {
+		(stored.State != "enabled" && stored.State != "disabled" && stored.State != "revoked") {
 		return record, nil, errClaudeSupplyStorage
 	}
 	stored.Effective = false

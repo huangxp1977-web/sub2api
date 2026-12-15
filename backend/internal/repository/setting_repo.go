@@ -101,6 +101,15 @@ func (r *settingRepository) ReplaceExistingAdminAPIKey(ctx context.Context, valu
 
 // CompareAndSetClaudeSupply never creates a record or overwrites a concurrent change.
 func (r *settingRepository) CompareAndSetClaudeSupply(ctx context.Context, snapshot *service.Account, key, expected, next string) (bool, error) {
+	return r.writeClaudeSupply(ctx, snapshot, key, &expected, next)
+}
+
+// CreateClaudeSupply checks the same account/proxy snapshot, but can only insert.
+func (r *settingRepository) CreateClaudeSupply(ctx context.Context, snapshot *service.Account, key, next string) (bool, error) {
+	return r.writeClaudeSupply(ctx, snapshot, key, nil, next)
+}
+
+func (r *settingRepository) writeClaudeSupply(ctx context.Context, snapshot *service.Account, key string, expected *string, next string) (bool, error) {
 	tx, err := r.client.Tx(ctx)
 	if err != nil {
 		return false, err
@@ -139,7 +148,17 @@ func (r *settingRepository) CompareAndSetClaudeSupply(ctx context.Context, snaps
 		(row.ProxyID != nil && *row.ProxyID != *snapshot.ProxyID) {
 		return false, nil
 	}
-	n, err := c.Setting.Update().Where(setting.KeyEQ(key), setting.ValueEQ(expected)).
+	if expected == nil {
+		err := c.Setting.Create().SetKey(key).SetValue(next).Exec(ctx)
+		if ent.IsConstraintError(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	}
+	n, err := c.Setting.Update().Where(setting.KeyEQ(key), setting.ValueEQ(*expected)).
 		SetValue(next).SetUpdatedAt(time.Now()).Save(ctx)
 	if err != nil || n != 1 {
 		return false, err

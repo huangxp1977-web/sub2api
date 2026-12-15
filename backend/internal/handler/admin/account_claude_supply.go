@@ -13,14 +13,18 @@ import (
 )
 
 func (h *AccountHandler) ClaudeSupplyStatus(s *service.SettingService) gin.HandlerFunc {
-	return func(c *gin.Context) { h.claudeSupplyAccess(c, s, false) }
+	return func(c *gin.Context) { h.claudeSupplyAccess(c, s, "read") }
 }
 
 func (h *AccountHandler) RebindClaudeSupply(s *service.SettingService) gin.HandlerFunc {
-	return func(c *gin.Context) { h.claudeSupplyAccess(c, s, true) }
+	return func(c *gin.Context) { h.claudeSupplyAccess(c, s, "rebind") }
 }
 
-func (h *AccountHandler) claudeSupplyAccess(c *gin.Context, s *service.SettingService, write bool) {
+func (h *AccountHandler) SetClaudeSupplyEnabled(s *service.SettingService) gin.HandlerFunc {
+	return func(c *gin.Context) { h.claudeSupplyAccess(c, s, "state") }
+}
+
+func (h *AccountHandler) claudeSupplyAccess(c *gin.Context, s *service.SettingService, operation string) {
 	actor, ok := middleware.GetAuthSubjectFromContext(c)
 	role, _ := middleware.GetUserRoleFromContext(c)
 	if !ok || actor.UserID <= 0 || role != service.RoleAdmin || c.GetString("auth_method") != service.AuditAuthMethodJWT {
@@ -37,11 +41,23 @@ func (h *AccountHandler) claudeSupplyAccess(c *gin.Context, s *service.SettingSe
 		ReviewVersion       string `json:"review_version"`
 		ConfirmSharedSupply bool   `json:"confirm_shared_supply"`
 	}
-	if write {
+	var state struct {
+		Revision            *int64 `json:"revision"`
+		Enabled             *bool  `json:"enabled"`
+		ReviewVersion       string `json:"review_version"`
+		ConfirmSharedSupply bool   `json:"confirm_shared_supply"`
+	}
+	if operation != "read" {
 		d := json.NewDecoder(http.MaxBytesReader(c.Writer, c.Request.Body, 512))
 		d.DisallowUnknownFields()
-		if d.Decode(&body) != nil || body.Revision <= 0 || len(body.ReviewVersion) != 64 || !body.ConfirmSharedSupply || d.Decode(new(any)) != io.EOF {
-			response.BadRequest(c, "Review the current account and explicitly confirm its use in the shared supply pool")
+		if operation == "rebind" {
+			if d.Decode(&body) != nil || body.Revision <= 0 || len(body.ReviewVersion) != 64 || !body.ConfirmSharedSupply || d.Decode(new(any)) != io.EOF {
+				response.BadRequest(c, "Review the current account and explicitly confirm its use in the shared supply pool")
+				return
+			}
+		} else if d.Decode(&state) != nil || state.Revision == nil || *state.Revision < 0 || state.Enabled == nil ||
+			(*state.Enabled && (len(state.ReviewVersion) != 64 || !state.ConfirmSharedSupply)) || d.Decode(new(any)) != io.EOF {
+			response.BadRequest(c, "Specify the current revision and explicitly confirm any enablement")
 			return
 		}
 	}
@@ -59,9 +75,15 @@ func (h *AccountHandler) claudeSupplyAccess(c *gin.Context, s *service.SettingSe
 		response.Error(c, http.StatusNotFound, "Account not found")
 		return
 	}
-	if write {
-		middleware.SetAuditExtra(c, map[string]any{"account_id": id, "supply_revision_before": body.Revision})
-		if err = s.RebindClaudeSupply(ctx, a, body.Revision, body.ReviewVersion, actor.UserID); err != nil {
+	if operation != "read" {
+		if operation == "rebind" {
+			middleware.SetAuditExtra(c, map[string]any{"account_id": id, "supply_revision_before": body.Revision})
+			err = s.RebindClaudeSupply(ctx, a, body.Revision, body.ReviewVersion, actor.UserID)
+		} else {
+			middleware.SetAuditExtra(c, map[string]any{"account_id": id, "supply_revision_before": *state.Revision, "enabled": *state.Enabled})
+			err = s.SetClaudeSupplyEnabled(ctx, a, *state.Revision, *state.Enabled, state.ReviewVersion, actor.UserID)
+		}
+		if err != nil {
 			response.ErrorFrom(c, err)
 			return
 		}
@@ -76,11 +98,12 @@ func (h *AccountHandler) claudeSupplyAccess(c *gin.Context, s *service.SettingSe
 		response.ErrorFrom(c, err)
 		return
 	}
-	if write && !st.BindingCurrent {
-		response.Error(c, http.StatusConflict, "Account changed; reload supply status")
+	if (operation == "rebind" && !st.BindingCurrent) ||
+		(operation == "state" && (*state.Enabled != (st.State == "enabled") || (*state.Enabled && !st.BindingCurrent))) {
+		response.Error(c, http.StatusConflict, "Account or supply state changed; reload supply status")
 		return
 	}
-	if write {
+	if operation != "read" {
 		middleware.SetAuditExtra(c, map[string]any{"supply_revision_after": st.Revision})
 	}
 	response.Success(c, st)

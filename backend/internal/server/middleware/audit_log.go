@@ -53,6 +53,7 @@ func SkipAudit(c *gin.Context) {
 // are never accepted through this channel.
 var auditExtraAllowedKeys = map[string]struct{}{
 	"admin_key_id": {}, "full_access": {}, "full_access_before": {},
+	"account_id": {}, "supply_revision_before": {}, "supply_revision_after": {},
 	"mcp_grant_id": {}, "mcp_tool": {},
 	"result": {}, "error_code": {}, "enabled": {}, "blocking_enabled": {},
 	"config_version": {}, "endpoint_count": {}, "scanner_count": {},
@@ -131,6 +132,7 @@ var auditActionOverrides = map[string]string{
 	"POST /api/v1/auth/refresh":                               service.AuditActionTokenRefresh,
 	"POST /api/v1/user/totp/step-up":                          service.AuditActionStepUpVerify,
 	"POST /api/v1/admin/audit-logs/clear":                     service.AuditActionAuditLogClear,
+	"PATCH /api/v1/admin/accounts/:id/claude-supply":          "admin.accounts.claude_supply.set_enabled",
 	"POST /api/v1/admin/accounts/:id/claude-supply/rebind":    "admin.accounts.claude_supply.rebind",
 	"POST /api/v1/admin/accounts/data":                        "admin.accounts.import",
 	"POST /api/v1/admin/backups":                              "admin.backups.create",
@@ -152,6 +154,7 @@ var auditActionOverrides = map[string]string{
 var auditBodyOmittedRoutes = map[string]struct{}{
 	"POST /api/v1/auth/passkey/login/finish":                    {},
 	"POST /api/v1/user/passkeys/register/finish":                {},
+	"PATCH /api/v1/admin/accounts/:id/claude-supply":            {},
 	"POST /api/v1/admin/accounts/:id/claude-supply/rebind":      {},
 	"POST /api/v1/admin/accounts/import/codex-session":          {},
 	"PUT /api/v1/admin/accounts/:id/ollama-cloud-usage/session": {},

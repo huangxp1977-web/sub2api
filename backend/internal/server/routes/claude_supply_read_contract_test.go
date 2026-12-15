@@ -52,7 +52,7 @@ func TestClaudeSupplyPublishedReadContract(t *testing.T) {
 		{"ordinary_user", http.MethodGet, "/4242/claude-supply", "user", "jwt", 403},
 		{"admin_key", http.MethodGet, "/4242/claude-supply", "admin", "admin_api_key", 403},
 		{"invalid_id", http.MethodGet, "/0/claude-supply", "admin", "jwt", 400},
-		{"no_new_toggle", http.MethodPatch, "/4242/claude-supply", "admin", "jwt", 404},
+		{"toggle_requires_body", http.MethodPatch, "/4242/claude-supply", "admin", "jwt", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &config.Config{}
