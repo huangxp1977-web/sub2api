@@ -151,6 +151,29 @@ func groupBillsOpenAIFastAtStandard(apiKey *APIKey, account *Account, serviceTie
 	}
 }
 
+// resolveOpenAIRecordUsageBillingModel resolves the primary billing model for
+// OpenAI gateway usage settlement.
+// Default (no channel / unmapped channel_mapped) bills by the client-requested
+// model (result.Model), matching Anthropic/Gemini/Antigravity. result.BillingModel
+// (account-mapped or media-specific model) is selected when the channel
+// explicitly uses BillingModelSourceUpstream or when the request is media-billed
+// (image/video per-unit pricing).
+func resolveOpenAIRecordUsageBillingModel(result *OpenAIForwardResult, input *OpenAIRecordUsageInput) string {
+	billingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
+	if trimmed := strings.TrimSpace(result.BillingModel); trimmed != "" {
+		if input.BillingModelSource == BillingModelSourceUpstream || result.ImageCount > 0 || result.VideoCount > 0 {
+			billingModel = trimmed
+		}
+	}
+	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
+		billingModel = input.ChannelMappedModel
+	}
+	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
+		billingModel = input.OriginalModel
+	}
+	return billingModel
+}
+
 // RecordUsage records usage and deducts balance
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
 	if input == nil {
@@ -215,21 +238,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
 
 	var cost *CostBreakdown
-	billingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	if result.BillingModel != "" {
-		billingModel = strings.TrimSpace(result.BillingModel)
-	}
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
-		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
-		billingModel = input.OriginalModel
-	}
+	billingModel := resolveOpenAIRecordUsageBillingModel(result, input)
 	billingModels := usageBillingModelCandidates(
 		billingModel,
-		result.BillingModel,
 		input.ChannelMappedModel,
 		input.OriginalModel,
+		result.BillingModel,
 		result.UpstreamModel,
 		result.Model,
 	)

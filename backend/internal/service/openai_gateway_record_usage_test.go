@@ -1898,6 +1898,156 @@ func TestOpenAIGatewayServiceRecordUsage_ResponsesMappedBillingModelHonorsBillin
 	}
 }
 
+func TestOpenAIGatewayServiceRecordUsage_DefaultAndUnmappedChannelBillByRequestedModel(t *testing.T) {
+	usage := OpenAIUsage{InputTokens: 1000, OutputTokens: 500}
+	tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
+
+	t.Run("no channel defaults to requested model instead of account-mapped billing model", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		subRepo := &openAIRecordUsageSubRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		opusCost, err := svc.billingService.CalculateCost("claude-opus-5-5", tokens, 1.1)
+		require.NoError(t, err)
+		gptCost, err := svc.billingService.CalculateCost("gpt-5.4", tokens, 1.1)
+		require.NoError(t, err)
+		require.NotEqual(t, opusCost.ActualCost, gptCost.ActualCost, "sanity check: opus and gpt-5.4 must have different pricing")
+
+		err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "resp_default_requested_model",
+				Model:         "claude-opus-5-5",
+				BillingModel:  "gpt-5.4",
+				UpstreamModel: "gpt-5.4",
+				Usage:         usage,
+				Duration:      time.Second,
+			},
+			APIKey:  &APIKey{ID: 10},
+			User:    &User{ID: 20},
+			Account: &Account{ID: 30, Platform: PlatformOpenAI},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, opusCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
+		require.InDelta(t, opusCost.ActualCost, userRepo.lastAmount, 1e-12)
+	})
+
+	t.Run("unmapped channel_mapped bills by requested model instead of account-mapped billing model", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		subRepo := &openAIRecordUsageSubRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		opusCost, err := svc.billingService.CalculateCost("claude-opus-5-5", tokens, 1.1)
+		require.NoError(t, err)
+
+		err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "resp_unmapped_channel_requested_model",
+				Model:         "claude-opus-5-5",
+				BillingModel:  "gpt-5.4",
+				UpstreamModel: "gpt-5.4",
+				Usage:         usage,
+				Duration:      time.Second,
+			},
+			APIKey:  &APIKey{ID: 10},
+			User:    &User{ID: 20},
+			Account: &Account{ID: 30, Platform: PlatformOpenAI},
+			ChannelUsageFields: ChannelUsageFields{
+				ChannelID:          1,
+				OriginalModel:      "claude-opus-5-5",
+				ChannelMappedModel: "claude-opus-5-5",
+				BillingModelSource: BillingModelSourceChannelMapped,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, opusCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
+	})
+
+	t.Run("no channel preserves media billing model for image tool turns", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		subRepo := &openAIRecordUsageSubRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "resp_default_image_billing_model",
+				Model:         "gpt-5.4",
+				BillingModel:  "gpt-image-1",
+				UpstreamModel: "gpt-5.4",
+				ImageCount:    1,
+				ImageSize:     "1K",
+				Usage:         usage,
+				Duration:      time.Second,
+			},
+			APIKey:  &APIKey{ID: 10},
+			User:    &User{ID: 20},
+			Account: &Account{ID: 30, Platform: PlatformOpenAI},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.NotNil(t, usageRepo.lastLog.BillingMode)
+		require.Equal(t, string(BillingModeImage), *usageRepo.lastLog.BillingMode)
+		require.True(t, usageRepo.lastLog.ActualCost > 0)
+	})
+
+	t.Run("no channel preserves media billing model for video turns", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		subRepo := &openAIRecordUsageSubRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "resp_default_video_billing_model",
+				Model:         "grok-4",
+				BillingModel:  "grok-imagine-video",
+				UpstreamModel: "grok-4",
+				VideoCount:    1,
+				Duration:      time.Second,
+			},
+			APIKey:  &APIKey{ID: 10},
+			User:    &User{ID: 20},
+			Account: &Account{ID: 30, Platform: PlatformGrok},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.NotNil(t, usageRepo.lastLog.BillingMode)
+		require.Equal(t, string(BillingModeVideo), *usageRepo.lastLog.BillingMode)
+		require.True(t, usageRepo.lastLog.ActualCost > 0)
+	})
+
+	t.Run("CN provider still filters claude requested model when no explicit pricing", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
+		userRepo := &openAIRecordUsageUserRepoStub{}
+		subRepo := &openAIRecordUsageSubRepoStub{}
+		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		kimiCost, err := svc.billingService.CalculateCost("kimi-k2", tokens, 1.1)
+		require.NoError(t, err)
+
+		err = svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
+			Result: &OpenAIForwardResult{
+				RequestID:     "resp_cn_provider_filter",
+				Model:         "claude-opus-5-5",
+				BillingModel:  "kimi-k2",
+				UpstreamModel: "kimi-k2",
+				Usage:         usage,
+				Duration:      time.Second,
+			},
+			APIKey:  &APIKey{ID: 10},
+			User:    &User{ID: 20},
+			Account: &Account{ID: 30, Platform: PlatformKimi},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, kimiCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
+	})
+}
+
 func TestOpenAIGatewayServiceRecordUsage_BillsCompactOpenAIModelAlias(t *testing.T) {
 	usageRepo := &openAIRecordUsageLogRepoStub{inserted: true}
 	userRepo := &openAIRecordUsageUserRepoStub{}
