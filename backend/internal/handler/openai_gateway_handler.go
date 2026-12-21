@@ -134,18 +134,27 @@ func openAIWSIngressEndedByClient(err error) bool {
 }
 
 func openAIWSTurnBillingModel(result *service.OpenAIForwardResult, mapping service.ChannelMappingResult, requestedModel, upstreamModel string) string {
+	requestedModel = strings.TrimSpace(requestedModel)
+	upstreamModel = strings.TrimSpace(upstreamModel)
+
 	billingModel := ""
 	if result != nil {
 		billingModel = strings.TrimSpace(result.BillingModel)
 	}
 	if billingModel == "" {
-		billingModel = strings.TrimSpace(upstreamModel)
-	}
-	if billingModel == "" {
-		billingModel = strings.TrimSpace(requestedModel)
+		if mapping.BillingModelSource == service.BillingModelSourceUpstream {
+			billingModel = upstreamModel
+			if billingModel == "" {
+				billingModel = requestedModel
+			}
+		} else {
+			billingModel = requestedModel
+			if billingModel == "" {
+				billingModel = upstreamModel
+			}
+		}
 	}
 
-	requestedModel = strings.TrimSpace(requestedModel)
 	switch mapping.BillingModelSource {
 	case service.BillingModelSourceRequested:
 		if requestedModel != "" {
