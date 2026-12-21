@@ -1972,11 +1972,15 @@ func TestOpenAIGatewayServiceRecordUsage_DefaultAndUnmappedChannelBillByRequeste
 		subRepo := &openAIRecordUsageSubRepoStub{}
 		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
 
+		imageCost := svc.billingService.CalculateImageCost("grok-imagine-image-2.0", "1K", 1, nil, 1.1)
+		textFallbackCost := svc.billingService.CalculateImageCost("gpt-5.4", "1K", 1, nil, 1.1)
+		require.NotEqual(t, imageCost.ActualCost, textFallbackCost.ActualCost, "sanity check: media model must have distinct image price from text model fallback")
+
 		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
 			Result: &OpenAIForwardResult{
 				RequestID:     "resp_default_image_billing_model",
 				Model:         "gpt-5.4",
-				BillingModel:  "gpt-image-1",
+				BillingModel:  "grok-imagine-image-2.0",
 				UpstreamModel: "gpt-5.4",
 				ImageCount:    1,
 				ImageSize:     "1K",
@@ -1991,7 +1995,7 @@ func TestOpenAIGatewayServiceRecordUsage_DefaultAndUnmappedChannelBillByRequeste
 		require.NotNil(t, usageRepo.lastLog)
 		require.NotNil(t, usageRepo.lastLog.BillingMode)
 		require.Equal(t, string(BillingModeImage), *usageRepo.lastLog.BillingMode)
-		require.True(t, usageRepo.lastLog.ActualCost > 0)
+		require.InDelta(t, imageCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
 	})
 
 	t.Run("no channel preserves media billing model for video turns", func(t *testing.T) {
@@ -1999,6 +2003,10 @@ func TestOpenAIGatewayServiceRecordUsage_DefaultAndUnmappedChannelBillByRequeste
 		userRepo := &openAIRecordUsageUserRepoStub{}
 		subRepo := &openAIRecordUsageSubRepoStub{}
 		svc := newOpenAIRecordUsageServiceForTest(usageRepo, userRepo, subRepo, nil)
+
+		videoCost := svc.billingService.CalculateVideoCost("grok-imagine-video", "", 1, 0, nil, 1.1)
+		textFallbackCost := svc.billingService.CalculateVideoCost("grok-4", "", 1, 0, nil, 1.1)
+		require.NotEqual(t, videoCost.ActualCost, textFallbackCost.ActualCost, "sanity check: media model must have distinct video price from text model fallback")
 
 		err := svc.RecordUsage(context.Background(), &OpenAIRecordUsageInput{
 			Result: &OpenAIForwardResult{
@@ -2017,7 +2025,7 @@ func TestOpenAIGatewayServiceRecordUsage_DefaultAndUnmappedChannelBillByRequeste
 		require.NotNil(t, usageRepo.lastLog)
 		require.NotNil(t, usageRepo.lastLog.BillingMode)
 		require.Equal(t, string(BillingModeVideo), *usageRepo.lastLog.BillingMode)
-		require.True(t, usageRepo.lastLog.ActualCost > 0)
+		require.InDelta(t, videoCost.ActualCost, usageRepo.lastLog.ActualCost, 1e-12)
 	})
 
 	t.Run("CN provider still filters claude requested model when no explicit pricing", func(t *testing.T) {
