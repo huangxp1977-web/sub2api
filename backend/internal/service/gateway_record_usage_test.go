@@ -825,3 +825,98 @@ func TestGatewayServiceRecordUsage_FastSpeedHonouredKeepsPremium(t *testing.T) {
 	require.NoError(t, err)
 	require.InDelta(t, fastCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-10)
 }
+
+func TestGatewayServiceRecordUsage_BillingModelSourceSymmetry(t *testing.T) {
+	tokens := UsageTokens{InputTokens: 1000, OutputTokens: 500}
+	usage := ClaudeUsage{InputTokens: 1000, OutputTokens: 500}
+
+	t.Run("default empty billing_model_source bills by requested model", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
+		svc, apiKey := newGatewayRecordUsageServiceWithResolverForTest(usageRepo)
+
+		opusCost, err := svc.billingService.CalculateCost("claude-opus-5-5", tokens, 1.0)
+		require.NoError(t, err)
+		sonnetCost, err := svc.billingService.CalculateCost("claude-sonnet-5-5", tokens, 1.0)
+		require.NoError(t, err)
+		require.NotEqual(t, opusCost.TotalCost, sonnetCost.TotalCost, "sanity check: opus and sonnet must have different pricing")
+
+		err = svc.RecordUsage(context.Background(), &RecordUsageInput{
+			Result: &ForwardResult{
+				RequestID:     "gw_default_requested",
+				Usage:         usage,
+				Model:         "claude-opus-5-5",
+				UpstreamModel: "claude-sonnet-5-5",
+				Duration:      time.Second,
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 1},
+			Account: &Account{ID: 1, Platform: PlatformAnthropic},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, opusCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-12)
+	})
+
+	t.Run("explicit upstream billing_model_source bills by upstream model", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
+		svc, apiKey := newGatewayRecordUsageServiceWithResolverForTest(usageRepo)
+
+		sonnetCost, err := svc.billingService.CalculateCost("claude-sonnet-5-5", tokens, 1.0)
+		require.NoError(t, err)
+
+		err = svc.RecordUsage(context.Background(), &RecordUsageInput{
+			Result: &ForwardResult{
+				RequestID:     "gw_explicit_upstream",
+				Usage:         usage,
+				Model:         "claude-opus-5-5",
+				UpstreamModel: "claude-sonnet-5-5",
+				Duration:      time.Second,
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 1},
+			Account: &Account{ID: 1, Platform: PlatformAnthropic},
+			ChannelUsageFields: ChannelUsageFields{
+				ChannelID:          1,
+				OriginalModel:      "claude-opus-5-5",
+				ChannelMappedModel: "claude-opus-5-5",
+				BillingModelSource: BillingModelSourceUpstream,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, sonnetCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-12)
+	})
+
+	t.Run("composite group with explicit upstream billing_model_source honors upstream model", func(t *testing.T) {
+		usageRepo := &openAIRecordUsageBestEffortLogRepoStub{}
+		svc, apiKey := newGatewayRecordUsageServiceWithResolverForTest(usageRepo)
+		apiKey.Group = &Group{ID: 99, Platform: PlatformComposite, RateMultiplier: 1.0}
+		gid := int64(99)
+		apiKey.GroupID = &gid
+
+		sonnetCost, err := svc.billingService.CalculateCost("claude-sonnet-5-5", tokens, 1.0)
+		require.NoError(t, err)
+
+		err = svc.RecordUsage(context.Background(), &RecordUsageInput{
+			Result: &ForwardResult{
+				RequestID:     "gw_composite_explicit_upstream",
+				Usage:         usage,
+				Model:         "claude-opus-5-5",
+				UpstreamModel: "claude-sonnet-5-5",
+				Duration:      time.Second,
+			},
+			APIKey:  apiKey,
+			User:    &User{ID: 1},
+			Account: &Account{ID: 1, Platform: PlatformAnthropic},
+			ChannelUsageFields: ChannelUsageFields{
+				ChannelID:          1,
+				OriginalModel:      "claude-opus-5-5",
+				ChannelMappedModel: "claude-opus-5-5",
+				BillingModelSource: BillingModelSourceUpstream,
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, usageRepo.lastLog)
+		require.InDelta(t, sonnetCost.TotalCost, usageRepo.lastLog.TotalCost, 1e-12)
+	})
+}
