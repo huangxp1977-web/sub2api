@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"math"
@@ -27,6 +28,7 @@ import (
 var (
 	ErrAPIKeyNotFound       = infraerrors.NotFound("API_KEY_NOT_FOUND", "api key not found")
 	ErrGroupNotAllowed      = infraerrors.Forbidden("GROUP_NOT_ALLOWED", "user is not allowed to bind this group")
+	ErrGroupPortalKeyHidden = infraerrors.Forbidden("GROUP_PORTAL_KEY_HIDDEN", "api keys in this group are managed by the platform and cannot be self-managed")
 	ErrAPIKeyExists         = infraerrors.Conflict("API_KEY_EXISTS", "api key already exists")
 	ErrAPIKeyTooShort       = infraerrors.BadRequest("API_KEY_TOO_SHORT", "api key must be at least 16 characters")
 	ErrAPIKeyInvalidChars   = infraerrors.BadRequest("API_KEY_INVALID_CHARS", "api key can only contain letters, numbers, underscores, and hyphens")
@@ -491,6 +493,28 @@ func (s *APIKeyService) canUserBindGroup(ctx context.Context, user *User, group 
 	return user.CanBindGroup(group.ID, group.IsExclusive)
 }
 
+// isGroupPortalKeyHidden 检查分组是否开启 portal_key_hidden。
+// 优先使用预加载的 group；否则在 groupID 非空时回查 groupRepo（分组已软删/不存在时视为未隐藏，允许清理孤儿 Key）。
+func (s *APIKeyService) isGroupPortalKeyHidden(ctx context.Context, group *Group, groupID *int64) (bool, error) {
+	if group != nil {
+		return group.PortalKeyHidden, nil
+	}
+	if groupID == nil || s.groupRepo == nil {
+		return false, nil
+	}
+	loaded, err := s.groupRepo.GetByID(ctx, *groupID)
+	if err != nil {
+		if errors.Is(err, ErrGroupNotFound) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get group: %w", err)
+	}
+	if loaded == nil {
+		return false, nil
+	}
+	return loaded.PortalKeyHidden, nil
+}
+
 // Create 创建API Key
 func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIKeyRequest) (*APIKey, error) {
 	if err := validateCreateAPIKeyRequest(req); err != nil {
@@ -521,6 +545,9 @@ func (s *APIKeyService) Create(ctx context.Context, userID int64, req CreateAPIK
 		group, err := s.groupRepo.GetByID(ctx, *req.GroupID)
 		if err != nil {
 			return nil, fmt.Errorf("get group: %w", err)
+		}
+		if group.PortalKeyHidden {
+			return nil, ErrGroupPortalKeyHidden
 		}
 
 		// 检查用户是否可以绑定该分组
@@ -817,6 +844,14 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		return nil, ErrInsufficientPerms
 	}
 
+	hidden, err := s.isGroupPortalKeyHidden(ctx, apiKey.Group, apiKey.GroupID)
+	if err != nil {
+		return nil, err
+	}
+	if hidden {
+		return nil, ErrGroupPortalKeyHidden
+	}
+
 	// 验证 IP 白名单格式
 	if req.IPWhitelist != nil && len(*req.IPWhitelist) > 0 {
 		if invalid := ip.ValidateIPPatterns(*req.IPWhitelist); len(invalid) > 0 {
@@ -854,6 +889,9 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		group, err := s.groupRepo.GetByID(ctx, *req.GroupID)
 		if err != nil {
 			return nil, fmt.Errorf("get group: %w", err)
+		}
+		if group.PortalKeyHidden {
+			return nil, ErrGroupPortalKeyHidden
 		}
 
 		if !s.canUserBindGroup(ctx, user, group) {
@@ -958,14 +996,22 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 
 // Delete 删除API Key
 func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) error {
-	key, ownerID, err := s.apiKeyRepo.GetKeyAndOwnerID(ctx, id)
+	apiKey, err := s.apiKeyRepo.GetByID(ctx, id)
 	if err != nil {
 		return fmt.Errorf("get api key: %w", err)
 	}
 
 	// 验证当前用户是否为该 API Key 的所有者
-	if ownerID != userID {
+	if apiKey.UserID != userID {
 		return ErrInsufficientPerms
+	}
+
+	hidden, err := s.isGroupPortalKeyHidden(ctx, apiKey.Group, apiKey.GroupID)
+	if err != nil {
+		return err
+	}
+	if hidden {
+		return ErrGroupPortalKeyHidden
 	}
 
 	// 事务内:写审计 + 软删除(tombstone)。
@@ -975,7 +1021,7 @@ func (s *APIKeyService) Delete(ctx context.Context, id int64, userID int64) erro
 
 	// 删除成功后再清理缓存,避免"缓存已清但删除失败"的竞态。
 	// 注意:不清零创建相关计数,否则"删除后反复新建"即可绕过创建限流。
-	s.InvalidateAuthCacheByKey(ctx, key)
+	s.InvalidateAuthCacheByKey(ctx, apiKey.Key)
 	s.lastUsedTouchL1.Delete(id)
 
 	return nil
