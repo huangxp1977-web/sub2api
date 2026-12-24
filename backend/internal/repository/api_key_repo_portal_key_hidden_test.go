@@ -79,3 +79,52 @@ func TestAPIKeyRepo_GroupSelectIncludesPortalKeyHidden(t *testing.T) {
 		require.False(t, reloaded.PortalKeyHidden)
 	})
 }
+
+func TestAPIKeyRepo_Create_RespectsTxContext(t *testing.T) {
+	t.Run("rollback leaves no row", func(t *testing.T) {
+		repo, client := newAPIKeyRepoSQLite(t)
+		ctx := context.Background()
+		user := mustCreateAPIKeyRepoUser(t, ctx, client, "tx-create-rollback@test.com")
+
+		tx, err := client.Tx(ctx)
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(ctx, tx)
+
+		key := &service.APIKey{
+			UserID: user.ID,
+			Key:    "sk-tx-create-rollback-test",
+			Name:   "Rollback Key",
+			Status: service.StatusActive,
+		}
+		require.NoError(t, repo.Create(txCtx, key))
+		require.NoError(t, tx.Rollback())
+
+		_, err = repo.GetByKey(ctx, key.Key)
+		require.ErrorIs(t, err, service.ErrAPIKeyNotFound)
+	})
+
+	t.Run("commit persists row", func(t *testing.T) {
+		repo, client := newAPIKeyRepoSQLite(t)
+		ctx := context.Background()
+		user := mustCreateAPIKeyRepoUser(t, ctx, client, "tx-create-commit@test.com")
+
+		tx, err := client.Tx(ctx)
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(ctx, tx)
+
+		key := &service.APIKey{
+			UserID: user.ID,
+			Key:    "sk-tx-create-commit-test",
+			Name:   "Commit Key",
+			Status: service.StatusActive,
+		}
+		require.NoError(t, repo.Create(txCtx, key))
+		require.NoError(t, tx.Commit())
+
+		got, err := repo.GetByKey(ctx, key.Key)
+		require.NoError(t, err)
+		require.Equal(t, key.ID, got.ID)
+		require.Equal(t, key.Key, got.Key)
+		require.Equal(t, key.Name, got.Name)
+	})
+}
