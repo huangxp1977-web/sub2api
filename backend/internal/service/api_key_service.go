@@ -385,22 +385,27 @@ func (s *APIKeyService) compileAPIKeyIPRules(apiKey *APIKey) {
 	apiKey.CompiledIPBlacklist = ip.CompileIPRules(apiKey.IPBlacklist)
 }
 
-// GenerateKey 生成随机API Key
-func (s *APIKeyService) GenerateKey() (string, error) {
+func generateRandomAPIKey(prefix string) (string, error) {
 	// 生成32字节随机数据
 	bytes := make([]byte, 32)
 	if _, err := rand.Read(bytes); err != nil {
 		return "", fmt.Errorf("generate random bytes: %w", err)
 	}
 
-	// 转换为十六进制字符串并添加前缀
-	prefix := s.cfg.Default.APIKeyPrefix
 	if prefix == "" {
 		prefix = "sk-"
 	}
 
-	key := prefix + hex.EncodeToString(bytes)
-	return key, nil
+	return prefix + hex.EncodeToString(bytes), nil
+}
+
+// GenerateKey 生成随机API Key
+func (s *APIKeyService) GenerateKey() (string, error) {
+	prefix := ""
+	if s.cfg != nil {
+		prefix = s.cfg.Default.APIKeyPrefix
+	}
+	return generateRandomAPIKey(prefix)
 }
 
 // ValidateCustomKey 验证自定义API Key格式

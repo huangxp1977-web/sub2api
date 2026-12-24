@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -1371,6 +1374,165 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 		return err
 	}
 	return s.groupRepo.UpdateSortOrders(ctx, updates)
+}
+
+// AdminCreateUserAPIKey 管理员为指定用户代建 API Key。
+// 允许绑定 portal_key_hidden=true 的分组，且不走用户自助创建的限流/数量上限；
+// 订阅分组仍需校验用户持有有效订阅，专属标准分组在事务内自动授予 allowed_groups。
+func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int64, input AdminCreateUserAPIKeyInput) (*APIKey, error) {
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		return nil, infraerrors.BadRequest("API_KEY_NAME_REQUIRED", "api key name is required")
+	}
+	for _, v := range []float64{input.Quota, input.RateLimit5h, input.RateLimit1d, input.RateLimit7d} {
+		if err := validateAPIKeyLimit(v); err != nil {
+			return nil, err
+		}
+	}
+	if input.ExpiresInDays != nil && *input.ExpiresInDays <= 0 {
+		return nil, infraerrors.BadRequest("API_KEY_EXPIRY_INVALID", "expires_in_days must be greater than zero")
+	}
+	if len(input.IPWhitelist) > 0 {
+		if invalid := ip.ValidateIPPatterns(input.IPWhitelist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+	if len(input.IPBlacklist) > 0 {
+		if invalid := ip.ValidateIPPatterns(input.IPBlacklist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+	if input.GroupID != nil && *input.GroupID <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_GROUP_ID", "group_id must be positive")
+	}
+
+	if _, err := s.userRepo.GetByID(ctx, userID); err != nil {
+		return nil, err
+	}
+
+	var group *Group
+	var groupID *int64
+	if input.GroupID != nil {
+		var err error
+		group, err = s.groupRepo.GetByID(ctx, *input.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		if group.Status != StatusActive {
+			return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+		}
+		if group.IsSubscriptionType() {
+			if s.userSubRepo == nil {
+				return nil, infraerrors.InternalServer("SUBSCRIPTION_REPOSITORY_UNAVAILABLE", "subscription repository is not configured")
+			}
+			if _, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, userID, group.ID); err != nil {
+				if errors.Is(err, ErrSubscriptionNotFound) {
+					return nil, infraerrors.BadRequest("SUBSCRIPTION_REQUIRED", "user does not have an active subscription for this group")
+				}
+				return nil, err
+			}
+		}
+		gid := group.ID
+		groupID = &gid
+	}
+
+	prefix := ""
+	if s.cfg != nil {
+		prefix = s.cfg.Default.APIKeyPrefix
+	}
+	key, err := generateRandomAPIKey(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("generate key: %w", err)
+	}
+
+	apiKey := &APIKey{
+		UserID:      userID,
+		Key:         key,
+		Name:        html.EscapeString(name),
+		GroupID:     groupID,
+		Group:       group,
+		Status:      StatusActive,
+		IPWhitelist: slices.Clone(input.IPWhitelist),
+		IPBlacklist: slices.Clone(input.IPBlacklist),
+		Quota:       input.Quota,
+		QuotaUsed:   0,
+		RateLimit5h: input.RateLimit5h,
+		RateLimit1d: input.RateLimit1d,
+		RateLimit7d: input.RateLimit7d,
+	}
+	if input.ExpiresInDays != nil && *input.ExpiresInDays > 0 {
+		expiresAt := time.Now().AddDate(0, 0, *input.ExpiresInDays)
+		apiKey.ExpiresAt = &expiresAt
+	}
+
+	if group != nil && group.IsExclusive && !group.IsSubscriptionType() {
+		opCtx := ctx
+		var tx *dbent.Tx
+		if s.entClient == nil {
+			logger.LegacyPrintf("service.admin", "Warning: entClient is nil, skipping transaction protection for exclusive group key creation")
+		} else {
+			var txErr error
+			tx, txErr = s.entClient.Tx(ctx)
+			if txErr != nil {
+				return nil, fmt.Errorf("begin transaction: %w", txErr)
+			}
+			defer func() { _ = tx.Rollback() }()
+			opCtx = dbent.NewTxContext(ctx, tx)
+		}
+
+		if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, userID, group.ID); addErr != nil {
+			return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
+		}
+		if err := s.apiKeyRepo.Create(opCtx, apiKey); err != nil {
+			return nil, fmt.Errorf("create api key: %w", err)
+		}
+		if tx != nil {
+			if err := tx.Commit(); err != nil {
+				return nil, fmt.Errorf("commit transaction: %w", err)
+			}
+		}
+	} else {
+		if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
+			return nil, fmt.Errorf("create api key: %w", err)
+		}
+	}
+
+	apiKey.Group = group
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	}
+	return apiKey, nil
+}
+
+// AdminUpdateAPIKeyIPWhitelist 管理员更新 API Key 的 IP 白名单。
+// 传入空切片会清空持久化白名单并失效 L1+L2 认证缓存。
+func (s *adminServiceImpl) AdminUpdateAPIKeyIPWhitelist(ctx context.Context, keyID int64, ipWhitelist []string) (*APIKey, error) {
+	if len(ipWhitelist) > 0 {
+		if invalid := ip.ValidateIPPatterns(ipWhitelist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+
+	apiKey, err := s.apiKeyRepo.GetByID(ctx, keyID)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(ipWhitelist) == 0 {
+		apiKey.IPWhitelist = []string{}
+	} else {
+		apiKey.IPWhitelist = slices.Clone(ipWhitelist)
+	}
+
+	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{IPRules: true}); err != nil {
+		return nil, fmt.Errorf("update api key ip whitelist: %w", err)
+	}
+
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	}
+
+	return apiKey, nil
 }
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定
