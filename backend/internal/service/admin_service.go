@@ -243,6 +243,7 @@ type CreateGroupInput struct {
 	Platform                  string
 	RateMultiplier            float64
 	IsExclusive               bool
+	PortalKeyHidden           bool
 	SubscriptionType          string   // standard/subscription
 	FiveHourLimitUSD          *float64 // 日限额 (USD)
 	FiveHourLimitEnabled      *bool
@@ -327,6 +328,7 @@ type UpdateGroupInput struct {
 	Platform                  string
 	RateMultiplier            *float64 // 使用指针以支持设置为0
 	IsExclusive               *bool
+	PortalKeyHidden           *bool
 	Status                    string
 	SubscriptionType          string   // standard/subscription
 	FiveHourLimitUSD          *float64 // 日限额 (USD)

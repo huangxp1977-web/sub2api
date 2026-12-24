@@ -182,6 +182,20 @@ func (_c *GroupCreate) SetNillableIsExclusive(v *bool) *GroupCreate {
 	return _c
 }
 
+// SetPortalKeyHidden sets the "portal_key_hidden" field.
+func (_c *GroupCreate) SetPortalKeyHidden(v bool) *GroupCreate {
+	_c.mutation.SetPortalKeyHidden(v)
+	return _c
+}
+
+// SetNillablePortalKeyHidden sets the "portal_key_hidden" field if the given value is not nil.
+func (_c *GroupCreate) SetNillablePortalKeyHidden(v *bool) *GroupCreate {
+	if v != nil {
+		_c.SetPortalKeyHidden(*v)
+	}
+	return _c
+}
+
 // SetStatus sets the "status" field.
 func (_c *GroupCreate) SetStatus(v string) *GroupCreate {
 	_c.mutation.SetStatus(v)
@@ -1123,6 +1137,10 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultIsExclusive
 		_c.mutation.SetIsExclusive(v)
 	}
+	if _, ok := _c.mutation.PortalKeyHidden(); !ok {
+		v := group.DefaultPortalKeyHidden
+		_c.mutation.SetPortalKeyHidden(v)
+	}
 	if _, ok := _c.mutation.Status(); !ok {
 		v := group.DefaultStatus
 		_c.mutation.SetStatus(v)
@@ -1320,6 +1338,9 @@ func (_c *GroupCreate) check() error {
 	}
 	if _, ok := _c.mutation.IsExclusive(); !ok {
 		return &ValidationError{Name: "is_exclusive", err: errors.New(`ent: missing required field "Group.is_exclusive"`)}
+	}
+	if _, ok := _c.mutation.PortalKeyHidden(); !ok {
+		return &ValidationError{Name: "portal_key_hidden", err: errors.New(`ent: missing required field "Group.portal_key_hidden"`)}
 	}
 	if _, ok := _c.mutation.Status(); !ok {
 		return &ValidationError{Name: "status", err: errors.New(`ent: missing required field "Group.status"`)}
@@ -1566,6 +1587,10 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.IsExclusive(); ok {
 		_spec.SetField(group.FieldIsExclusive, field.TypeBool, value)
 		_node.IsExclusive = value
+	}
+	if value, ok := _c.mutation.PortalKeyHidden(); ok {
+		_spec.SetField(group.FieldPortalKeyHidden, field.TypeBool, value)
+		_node.PortalKeyHidden = value
 	}
 	if value, ok := _c.mutation.Status(); ok {
 		_spec.SetField(group.FieldStatus, field.TypeString, value)
@@ -2108,6 +2133,18 @@ func (u *GroupUpsert) SetIsExclusive(v bool) *GroupUpsert {
 // UpdateIsExclusive sets the "is_exclusive" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateIsExclusive() *GroupUpsert {
 	u.SetExcluded(group.FieldIsExclusive)
+	return u
+}
+
+// SetPortalKeyHidden sets the "portal_key_hidden" field.
+func (u *GroupUpsert) SetPortalKeyHidden(v bool) *GroupUpsert {
+	u.Set(group.FieldPortalKeyHidden, v)
+	return u
+}
+
+// UpdatePortalKeyHidden sets the "portal_key_hidden" field to the value that was provided on create.
+func (u *GroupUpsert) UpdatePortalKeyHidden() *GroupUpsert {
+	u.SetExcluded(group.FieldPortalKeyHidden)
 	return u
 }
 
@@ -3298,6 +3335,20 @@ func (u *GroupUpsertOne) SetIsExclusive(v bool) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateIsExclusive() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateIsExclusive()
+	})
+}
+
+// SetPortalKeyHidden sets the "portal_key_hidden" field.
+func (u *GroupUpsertOne) SetPortalKeyHidden(v bool) *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetPortalKeyHidden(v)
+	})
+}
+
+// UpdatePortalKeyHidden sets the "portal_key_hidden" field to the value that was provided on create.
+func (u *GroupUpsertOne) UpdatePortalKeyHidden() *GroupUpsertOne {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdatePortalKeyHidden()
 	})
 }
 
@@ -4814,6 +4865,20 @@ func (u *GroupUpsertBulk) SetIsExclusive(v bool) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateIsExclusive() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateIsExclusive()
+	})
+}
+
+// SetPortalKeyHidden sets the "portal_key_hidden" field.
+func (u *GroupUpsertBulk) SetPortalKeyHidden(v bool) *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.SetPortalKeyHidden(v)
+	})
+}
+
+// UpdatePortalKeyHidden sets the "portal_key_hidden" field to the value that was provided on create.
+func (u *GroupUpsertBulk) UpdatePortalKeyHidden() *GroupUpsertBulk {
+	return u.Update(func(s *GroupUpsert) {
+		s.UpdatePortalKeyHidden()
 	})
 }
 
