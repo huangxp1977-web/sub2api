@@ -139,7 +139,7 @@ func TestPreviewRequestWindowsBoundaryAndPolicyPendingPG(t *testing.T) {
 		{"unverified covering", []string{"5h:untrusted_window_boundary"}},
 		{"future overlap", []string{"5h:window_overlap"}},
 		{"missing plan policy", []string{"5h:capacity_unverified", "7d:capacity_unverified"}},
-		{"nil plan with default policy", []string{"5h:capacity_unverified", "7d:capacity_unverified"}},
+		{"nil plan falls back to default policy", []string{"7d:capacity_unverified"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, ctx, rt, now, card := seedVerifiedOpenCard(t)
@@ -148,7 +148,7 @@ func TestPreviewRequestWindowsBoundaryAndPolicyPendingPG(t *testing.T) {
 			case "missing plan policy":
 				// Other plans in settings must not provide a fallback.
 				publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode+"-other", card.EffectiveAt, 30)
-			case "nil plan with default policy":
+			case "nil plan falls back to default policy":
 				if _, err := db.ExecContext(ctx, `UPDATE hosting.card SET plan_code=NULL WHERE card_id=$1`, card.CardID); err != nil {
 					t.Fatal(err)
 				}
@@ -169,7 +169,12 @@ func TestPreviewRequestWindowsBoundaryAndPolicyPendingPG(t *testing.T) {
 				stored = append(stored, insertPreviewWindow(t, ctx, rt, card, Window5h, now.Add(30*time.Minute), now.Add(330*time.Minute), CoverageVerified, 17))
 			}
 			got := requireWindowPreview(t, ctx, rt, previewFixtureScope(card.UserID), card.CardID, now, RequestWindowPending)
-			if got.FiveHour != nil || (got.SevenDay == nil) != (len(tc.reasons) == 2) || !reflect.DeepEqual(got.PendingReasons, tc.reasons) {
+			if tc.name == "nil plan falls back to default policy" {
+				if got.FiveHour == nil || got.FiveHour.CapacityUSD == nil || *got.FiveHour.CapacityUSD != 30 ||
+					got.SevenDay != nil || !reflect.DeepEqual(got.PendingReasons, tc.reasons) {
+					t.Fatalf("unexpected pending preview: %+v", got)
+				}
+			} else if got.FiveHour != nil || (got.SevenDay == nil) != (len(tc.reasons) == 2) || !reflect.DeepEqual(got.PendingReasons, tc.reasons) {
 				t.Fatalf("unexpected pending preview: %+v", got)
 			}
 			for _, want := range stored {

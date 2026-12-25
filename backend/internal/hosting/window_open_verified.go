@@ -114,40 +114,22 @@ func openVerifiedCurrentWindow(ctx context.Context, db *sql.DB, userID, cardID i
 }
 
 // verifiedWindowCapacity considers releases visible at the transaction snapshot
-// and published by the DB observation. Applicability is by window start, not
-// observation time; a tie is not resolved by list order.
+// and published by the DB observation via the shared plan_code resolver.
 func verifiedWindowCapacity(ctx context.Context, rt *Runtime, plan *string, kind WindowKind, startsAt, observedAt time.Time) (float64, error) {
-	if plan == nil || strings.TrimSpace(*plan) == "" {
-		return 0, ErrNoPolicy
-	}
 	versions, err := rt.ListPolicyVersions(ctx)
 	if err != nil {
 		return 0, err
 	}
-	var best *PolicyVersion
-	ambiguous := false
-	for i := range versions {
-		v := &versions[i]
-		if v.PlanCode != *plan || v.EffectiveAt.After(startsAt) || v.PublishedAt.After(observedAt) {
-			continue
-		}
-		if best == nil || v.EffectiveAt.After(best.EffectiveAt) {
-			best, ambiguous = v, false
-		} else if v.EffectiveAt.Equal(best.EffectiveAt) {
-			ambiguous = true
-		}
+	best, err := resolvePolicyForPlanWindow(versions, plan, startsAt, observedAt)
+	if err != nil {
+		return 0, err
 	}
-	if best == nil || ambiguous || best.EffectiveAt.IsZero() || best.PublishedAt.IsZero() ||
-		best.PolicyID <= 0 || strings.TrimSpace(best.PublishedBy) == "" || strings.TrimSpace(best.EvidenceRef) == "" {
-		return 0, ErrNoPolicy
+	switch kind {
+	case Window5h:
+		return best.Capacity5hUSD, nil
+	case Window7d:
+		return best.Capacity7dUSD, nil
+	default:
+		return 0, fmt.Errorf("%w: unknown window kind", ErrInvalidEvent)
 	}
-	capacity := best.Capacity5hUSD
-	if kind == Window7d {
-		capacity = best.Capacity7dUSD
-	}
-	// Reject values that overflow numeric(20,10) or round to zero there.
-	if !finiteWindowAmount(capacity) || capacity < 0.00000000005 || capacity >= 1e10 {
-		return 0, ErrNoPolicy
-	}
-	return capacity, nil
 }

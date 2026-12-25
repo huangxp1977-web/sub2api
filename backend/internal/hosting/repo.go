@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"time"
 )
@@ -538,9 +537,6 @@ func (r *Runtime) PublishPolicy(ctx context.Context, v PolicyVersion) (PolicyVer
 		if err != nil {
 			return PolicyVersion{}, err
 		}
-		if os.Getenv("HOSTING_POLICY_TRACE") != "" {
-			fmt.Fprintf(os.Stderr, "POLICY_TRACE attempt=%d readErr=%v rawLen=%d listLen=%d n=%d\n", attempt, readErr, len(raw), len(list), n)
-		}
 		if n == 1 {
 			return v, nil
 		}
@@ -549,33 +545,75 @@ func (r *Runtime) PublishPolicy(ctx context.Context, v PolicyVersion) (PolicyVer
 	return PolicyVersion{}, fmt.Errorf("hosting publish: concurrent modification retries exhausted")
 }
 
-// PolicyForWindow returns the latest version whose effective_at <= startsAt.
-func (r *Runtime) PolicyForWindow(ctx context.Context, startsAt time.Time) (*PolicyVersion, error) {
+func validPolicyCapacity(v float64) bool {
+	return finiteWindowAmount(v) && v >= 0.00000000005 && v < 1e10
+}
+
+func selectBestPolicy(versions []PolicyVersion, planCode string, startsAt, observedAt time.Time) (best *PolicyVersion, matched, ambiguous bool) {
+	for i := range versions {
+		v := &versions[i]
+		if v.PlanCode != planCode || v.EffectiveAt.After(startsAt) {
+			continue
+		}
+		if !observedAt.IsZero() && v.PublishedAt.After(observedAt) {
+			continue
+		}
+		matched = true
+		if best == nil || v.EffectiveAt.After(best.EffectiveAt) {
+			best, ambiguous = v, false
+		} else if v.EffectiveAt.Equal(best.EffectiveAt) {
+			ambiguous = true
+		}
+	}
+	return best, matched, ambiguous
+}
+
+// resolvePolicyForPlanWindow is the single authoritative policy lookup for a
+// card plan and window start. It matches an exact non-blank plan_code first,
+// falling back to an explicitly published "default" policy only when no
+// exact-plan candidate is eligible. Ties at the latest effective_at, missing
+// metadata, or unrepresentable capacities fail closed with ErrNoPolicy.
+func resolvePolicyForPlanWindow(versions []PolicyVersion, planCode *string, startsAt, observedAt time.Time) (*PolicyVersion, error) {
+	target := ""
+	if planCode != nil {
+		target = strings.TrimSpace(*planCode)
+	}
+	var best *PolicyVersion
+	var matched, ambiguous bool
+	if target != "" {
+		best, matched, ambiguous = selectBestPolicy(versions, target, startsAt, observedAt)
+		if ambiguous {
+			return nil, ErrNoPolicy
+		}
+	}
+	if !matched && target != "default" {
+		best, matched, ambiguous = selectBestPolicy(versions, "default", startsAt, observedAt)
+		if ambiguous {
+			return nil, ErrNoPolicy
+		}
+	}
+	if !matched || best == nil || best.PolicyID <= 0 || best.EffectiveAt.IsZero() || best.PublishedAt.IsZero() ||
+		strings.TrimSpace(best.PublishedBy) == "" || strings.TrimSpace(best.EvidenceRef) == "" ||
+		!validPolicyCapacity(best.Capacity5hUSD) || !validPolicyCapacity(best.Capacity7dUSD) {
+		return nil, ErrNoPolicy
+	}
+	v := *best
+	return &v, nil
+}
+
+// PolicyForPlanWindow returns the applicable policy version for planCode at
+// startsAt (exact plan_code first, falling back to explicit "default").
+func (r *Runtime) PolicyForPlanWindow(ctx context.Context, planCode *string, startsAt time.Time) (*PolicyVersion, error) {
 	list, err := r.ListPolicyVersions(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if len(list) == 0 {
-		return nil, ErrNoPolicy
-	}
-	var best *PolicyVersion
-	for i := range list {
-		if !list[i].EffectiveAt.After(startsAt) {
-			if best == nil || !list[i].EffectiveAt.Before(best.EffectiveAt) {
-				vv := list[i]
-				best = &vv
-			}
-		}
-	}
-	if best == nil {
-		return nil, fmt.Errorf("%w: no version effective at or before %s", ErrNoPolicy, startsAt)
-	}
-	return best, nil
+	return resolvePolicyForPlanWindow(list, planCode, startsAt, time.Time{})
 }
 
-// CapacityForWindow resolves the applicable capacity for a window start.
-func (r *Runtime) CapacityForWindow(ctx context.Context, startsAt time.Time, kind WindowKind) (*float64, error) {
-	v, err := r.PolicyForWindow(ctx, startsAt)
+// CapacityForPlanWindow resolves the applicable capacity for a plan and window start.
+func (r *Runtime) CapacityForPlanWindow(ctx context.Context, planCode *string, startsAt time.Time, kind WindowKind) (*float64, error) {
+	v, err := r.PolicyForPlanWindow(ctx, planCode, startsAt)
 	if err != nil {
 		return nil, err
 	}
@@ -589,4 +627,14 @@ func (r *Runtime) CapacityForWindow(ctx context.Context, startsAt time.Time, kin
 		return nil, fmt.Errorf("%w: unknown window kind", ErrInvalidEvent)
 	}
 	return &cap, nil
+}
+
+// PolicyForWindow delegates to PolicyForPlanWindow with a nil planCode.
+func (r *Runtime) PolicyForWindow(ctx context.Context, startsAt time.Time) (*PolicyVersion, error) {
+	return r.PolicyForPlanWindow(ctx, nil, startsAt)
+}
+
+// CapacityForWindow delegates to CapacityForPlanWindow with a nil planCode.
+func (r *Runtime) CapacityForWindow(ctx context.Context, startsAt time.Time, kind WindowKind) (*float64, error) {
+	return r.CapacityForPlanWindow(ctx, nil, startsAt, kind)
 }

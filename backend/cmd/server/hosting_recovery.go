@@ -28,7 +28,7 @@ func hasHostingRecoveryArgs(args []string) bool {
 		}
 		name, _, _ = strings.Cut(strings.TrimPrefix(name, "-"), "=")
 		switch name {
-		case "recover-hosting-usage", "hosting-apply", "hosting-user-id", "hosting-subscription-id", "hosting-group-id", "hosting-usage-ids":
+		case "recover-hosting-usage", "hosting-apply", "hosting-user-id", "hosting-subscription-id", "hosting-group-id", "hosting-usage-ids", "hosting-dsn", "hosting-scopes":
 			return true
 		}
 	}
@@ -122,10 +122,11 @@ func runHostingRecovery(args []string) int {
 	var selected, apply hostingRecoveryBool
 	flags.Var(&selected, "recover-hosting-usage", "Inspect exact hosting usage recovery")
 	flags.Var(&apply, "hosting-apply", "Apply eligible hosting usage recovery")
-	var user, subscription, group, usageIDs string
+	var user, subscription, group, usageIDs, dsn, scopes string
 	for name, dst := range map[string]*string{
 		"hosting-user-id": &user, "hosting-subscription-id": &subscription,
 		"hosting-group-id": &group, "hosting-usage-ids": &usageIDs,
+		"hosting-dsn": &dsn, "hosting-scopes": &scopes,
 	} {
 		flags.Func(name, "Required hosting recovery argument", func(raw string) error {
 			if *dst != "" || raw == "" {
@@ -148,12 +149,11 @@ func runHostingRecovery(args []string) int {
 		return 2
 	}
 	scope := hosting.RequestWindowScope{UserID: userID, SubscriptionID: subscriptionID, GroupID: groupID}
-	dsn := os.Getenv("HOSTING_RECOVERY_DSN")
 	if strings.TrimSpace(dsn) == "" {
-		fmt.Fprintln(os.Stderr, "hosting recovery: HOSTING_RECOVERY_DSN required")
+		fmt.Fprintln(os.Stderr, "hosting recovery: --hosting-dsn required")
 		return 2
 	}
-	if !hostingRecoveryScopeAllowed(os.Getenv("HOSTING_RECOVERY_SCOPES"), scope) {
+	if !hostingRecoveryScopeAllowed(scopes, scope) {
 		fmt.Fprintln(os.Stderr, "hosting recovery: scope not authorized")
 		return 2
 	}
