@@ -204,12 +204,11 @@ func (h *GatewayHandler) handleMessagesClaudeSupply(c *gin.Context, supply *gate
 		updater := h.gatewayService
 		forcePlatform, _ := ctx.Value(ctxkey.ForcePlatform).(string)
 		resolvedPlatform, _ := service.ResolvedTargetPlatformFromContext(ctx)
-		parent := selected.HostingObservation.WithContext(ctx)
 		record := h.submitUsageRecordTask
 		if supply.reasoning && reqStream {
 			record = h.submitMandatoryUsageRecordTask
 		}
-		record(parent, service.BindHostingUsageObservation(parent, func(worker context.Context) {
+		record(ctx, service.BindHostingRequestContext(ctx, func(worker context.Context) {
 			// Original channel lookup also depends on these platform selectors;
 			// the queue copies correlation IDs, not these values or the request body.
 			if forcePlatform != "" {

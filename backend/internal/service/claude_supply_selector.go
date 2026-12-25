@@ -71,13 +71,12 @@ type ClaudeSupplyAttempt struct {
 }
 
 type ClaudeSupplyResult struct {
-	HostingObservation HostingUsageObservation
-	Attempted          bool
-	Platform           string
-	AccountID          int64
-	ActualModel        string
-	BillingAccount     *Account // Detached, credential-free projection of the final checked account.
-	CountReasoningRPM  bool     // Successful forward on a final account with account RPM enabled.
+	Attempted         bool
+	Platform          string
+	AccountID         int64
+	ActualModel       string
+	BillingAccount    *Account // Detached, credential-free projection of the final checked account.
+	CountReasoningRPM bool     // Successful forward on a final account with account RPM enabled.
 }
 
 func claudeSupplyBillingAccount(account *Account) *Account {
@@ -114,8 +113,6 @@ var (
 )
 
 type ClaudeSupplySelector struct {
-	hostingKey              *APIKey
-	hostingSubscription     *UserSubscription
 	hostingGateway          *GatewayService
 	accounts                ClaudeSupplyAccountReader
 	keys                    ClaudeSupplyAPIKeyReader
@@ -520,10 +517,6 @@ func (s *ClaudeSupplySelector) tryCandidate(ctx context.Context, req ClaudeSuppl
 	if err != nil || !candidate.matchesAttempt(attempt, req.TargetModel) {
 		return ClaudeSupplyResult{}, nil
 	}
-	var observation HostingUsageObservation
-	if s.hostingGateway != nil {
-		observation = s.hostingGateway.FreezeHostingUsageObservation(ctx, req.UserID, s.hostingKey, s.hostingSubscription, candidate.id).ForDispatch(req.UserID, s.hostingKey, s.hostingSubscription)
-	}
 	fresh, err := s.accounts.GetByID(ctx, candidate.id)
 	if s.svgSupplyConfirmedExpired(ctx, req, candidate, checked, fresh, err) {
 		return ClaudeSupplyResult{}, errSVGSupplyCandidateExpired
@@ -558,7 +551,7 @@ func (s *ClaudeSupplySelector) tryCandidate(ctx context.Context, req ClaudeSuppl
 	}
 
 	// The fresh pre-send checks are not atomic with the subsequent network send.
-	result := ClaudeSupplyResult{HostingObservation: observation, Attempted: true, Platform: attempt.Platform, AccountID: attempt.AccountID, ActualModel: attempt.ActualModel}
+	result := ClaudeSupplyResult{Attempted: true, Platform: attempt.Platform, AccountID: attempt.AccountID, ActualModel: attempt.ActualModel}
 	var billingAccount *Account
 	if attempt.captureBillingAccount {
 		billingAccount = claudeSupplyBillingAccount(fresh)

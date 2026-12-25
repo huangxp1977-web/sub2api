@@ -310,38 +310,8 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 		defer routeTrace.log(c, reqLog, publicModel)
 	}
 
-	// SVG uses the normal admission above, but not the ordinary forwarding reservation.
-	if canonical && h.cfg != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformAnthropic && apiKey.GroupID != nil &&
-		!apiKey.Group.ClaudeCodeOnly && !apiKey.Group.RequireOAuthOnly && !apiKey.Group.RequirePrivacySet && !apiKey.Group.ProfitControlEnabled {
-		_, forced := middleware2.GetForcePlatformFromContext(c)
-		_, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context())
-		target := reqModel
-		if channelMapping.Mapped {
-			target = channelMapping.MappedModel
-		}
-		if !forced && !resolved && strings.HasPrefix(target, "claude-") {
-			if svgBody := rebuildGatewaySVGBody(body, target); svgBody != nil {
-				identityTrace.reason = "prior_svg_path"
-				clientIP := ip.GetSecurityClientIP(c, h.cfg.TrustForwardedIPForAPIKeyACL())
-				selector, transports := h.gatewayService.NewSVGSupply(h.apiKeyService, subscriptions, h.billingCacheService, apiKey, clientIP, subscription, svgBody, reqModel)
-				if selector == nil {
-					routeTrace.note("svg", "supply_setup_unavailable")
-					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Claude supply is unavailable", streamStarted)
-					return
-				}
-				req := service.ClaudeSupplyRequest{APIKeyID: apiKey.ID, UserID: subject.UserID, GroupID: *apiKey.GroupID, TargetModel: target, Purpose: service.ClaudeSupplySVGPurpose}
-				svgSupply := &gatewayMessagesClaudeSupply{selector: selector, newTransports: func([]byte) service.ClaudeSupplyTransports { return transports(svgBody) }, trace: routeTrace}
-				routeTrace.note("svg", "selected_for_dispatch")
-				if h.handleMessagesClaudeSupply(c, svgSupply, apiKey, req, body, reqStream, streamStarted, reqModel, channelMapping, subscription, pricingAt, publicModel) {
-					return
-				}
-			}
-		}
-	}
-
-	identityTrace.reason = "permission_ineligible"
-	// 余额模式在途预留：仅 standard（或未分组）模式预占钱包余额；
-	// subscription 走订阅在途预占；hosting 选卡冻结并预占卡级在途额度（绝不回退余额或订阅）。
+	// hosting 选卡冻结与卡级在途预占必须在 SVG / 身份 / 推理等防穿帮自动供给之前执行，
+	// 确保所有 hosting 入口均携带冻结的 HostingRequestContext，并在无卡/超额/待核时干净拒单。
 	if apiKey.Group != nil && apiKey.Group.IsHostingType() {
 		if apiKey.GroupID == nil || *apiKey.GroupID != apiKey.Group.ID {
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", streamStarted)
@@ -390,7 +360,41 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 			KeyID:     apiKey.ID,
 		}
 		c.Request = c.Request.WithContext(service.WithHostingRequestContext(c.Request.Context(), hc))
-	} else if apiKey.Group == nil || apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard {
+	}
+
+	// SVG uses the normal admission above, but not the ordinary forwarding reservation.
+	if canonical && h.cfg != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformAnthropic && apiKey.GroupID != nil &&
+		!apiKey.Group.ClaudeCodeOnly && !apiKey.Group.RequireOAuthOnly && !apiKey.Group.RequirePrivacySet && !apiKey.Group.ProfitControlEnabled {
+		_, forced := middleware2.GetForcePlatformFromContext(c)
+		_, resolved := service.ResolvedTargetPlatformFromContext(c.Request.Context())
+		target := reqModel
+		if channelMapping.Mapped {
+			target = channelMapping.MappedModel
+		}
+		if !forced && !resolved && strings.HasPrefix(target, "claude-") {
+			if svgBody := rebuildGatewaySVGBody(body, target); svgBody != nil {
+				identityTrace.reason = "prior_svg_path"
+				clientIP := ip.GetSecurityClientIP(c, h.cfg.TrustForwardedIPForAPIKeyACL())
+				selector, transports := h.gatewayService.NewSVGSupply(h.apiKeyService, subscriptions, h.billingCacheService, apiKey, clientIP, subscription, svgBody, reqModel)
+				if selector == nil {
+					routeTrace.note("svg", "supply_setup_unavailable")
+					h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Claude supply is unavailable", streamStarted)
+					return
+				}
+				req := service.ClaudeSupplyRequest{APIKeyID: apiKey.ID, UserID: subject.UserID, GroupID: *apiKey.GroupID, TargetModel: target, Purpose: service.ClaudeSupplySVGPurpose}
+				svgSupply := &gatewayMessagesClaudeSupply{selector: selector, newTransports: func([]byte) service.ClaudeSupplyTransports { return transports(svgBody) }, trace: routeTrace}
+				routeTrace.note("svg", "selected_for_dispatch")
+				if h.handleMessagesClaudeSupply(c, svgSupply, apiKey, req, body, reqStream, streamStarted, reqModel, channelMapping, subscription, pricingAt, publicModel) {
+					return
+				}
+			}
+		}
+	}
+
+	identityTrace.reason = "permission_ineligible"
+	// 余额模式在途预留：仅 standard（或未分组）模式预占钱包余额；
+	// subscription 走订阅在途预占；hosting 已在上方完成选卡冻结与卡级在途预占（绝不回退余额或订阅）。
+	if apiKey.Group == nil || apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard {
 		inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 		if err != nil {
 			reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))

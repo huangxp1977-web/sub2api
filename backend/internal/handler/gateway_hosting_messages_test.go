@@ -615,3 +615,271 @@ func TestGatewayHandler_HostingMessages_BlocksPromptTooLongFallbackFromHostingSo
 	require.False(t, allowPromptTooLongFallback(standardKey, standardKey, false, nil))
 	require.True(t, allowPromptTooLongFallback(standardKey, standardKey, false, &fallbackID))
 }
+
+func TestGatewayHandler_HostingMessages_SVGRunsAdmissionBeforeSVGSupply(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		userID int64 = 700
+		cardID int64 = 55
+	)
+	svgBody := `{"model":"claude-sonnet-4-5","max_tokens":128,"messages":[{"role":"user","content":"Generate an SVG icon of a star."}]}`
+
+	t.Run("exhausted 5h rejects 429 before svg supply", func(t *testing.T) {
+		db := mockSelectRequestAdmissionDB(t, userID, cardID, 10, 10, 0, 100)
+		selector := &countingHostingSelector{inner: *hosting.NewRuntime(db)}
+		scopeCache := newHostingScopeCacheStub()
+		h, apiKey := newHostingMessagesTestEnv(t, nil, selector, scopeCache, &capturingUsageBillingRepo{}, nil)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(svgBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+		h.CanonicalMessages(c, nil, nil)
+
+		require.Equal(t, int64(1), selector.calls.Load(), "hosting admission must run before svgSupply")
+		require.Equal(t, http.StatusTooManyRequests, rec.Code, rec.Body.String())
+		body := rec.Body.String()
+		require.Contains(t, body, "rate_limit_error")
+		for _, leaked := range []string{"hosting", "card_id", "GPT", "Antigravity", "failover", "Claude supply"} {
+			require.NotContains(t, body, leaked)
+		}
+	})
+
+	t.Run("missing card rejects before svg supply", func(t *testing.T) {
+		selector := &countingHostingSelector{
+			fn: func(context.Context, int64, time.Time) (hosting.RequestAdmission, hosting.Admission, error) {
+				return hosting.RequestAdmission{}, hosting.Admission{Blocked: []hosting.BlockReason{hosting.BlockCardNotFound}}, nil
+			},
+		}
+		scopeCache := newHostingScopeCacheStub()
+		h, apiKey := newHostingMessagesTestEnv(t, nil, selector, scopeCache, &capturingUsageBillingRepo{}, nil)
+
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(svgBody))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+		h.CanonicalMessages(c, nil, nil)
+
+		require.Equal(t, int64(1), selector.calls.Load(), "hosting admission must run before svgSupply")
+		require.NotContains(t, rec.Body.String(), "Claude supply")
+		require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	})
+}
+
+type svgHostingAccountRepo struct {
+	service.AccountRepository
+	account *service.Account
+}
+
+func (r *svgHostingAccountRepo) ListByPlatform(_ context.Context, platform string) ([]service.Account, error) {
+	if r.account == nil || r.account.Platform != platform {
+		return nil, nil
+	}
+	return []service.Account{*r.account}, nil
+}
+
+func (r *svgHostingAccountRepo) GetByID(_ context.Context, id int64) (*service.Account, error) {
+	if r.account == nil || r.account.ID != id {
+		return nil, service.ErrAccountNotFound
+	}
+	return r.account, nil
+}
+
+type svgHostingAPIKeyRepo struct {
+	service.APIKeyRepository
+	key *service.APIKey
+}
+
+func (r *svgHostingAPIKeyRepo) GetByKeyForAuth(context.Context, string) (*service.APIKey, error) {
+	return r.key, nil
+}
+
+func (r *svgHostingAPIKeyRepo) GetByIDForAuth(context.Context, int64) (*service.APIKey, error) {
+	return r.key, nil
+}
+
+type svgHostingSettingRepo struct {
+	service.SettingRepository
+	raw string
+}
+
+func (r *svgHostingSettingRepo) GetValue(context.Context, string) (string, error) {
+	if r.raw == "" {
+		return "", service.ErrSettingNotFound
+	}
+	return r.raw, nil
+}
+
+func (r *svgHostingSettingRepo) CreateClaudeSupply(_ context.Context, _ *service.Account, _, next string) (bool, error) {
+	if r.raw != "" {
+		return false, nil
+	}
+	r.raw = next
+	return true, nil
+}
+
+func (r *svgHostingSettingRepo) CompareAndSetClaudeSupply(_ context.Context, _ *service.Account, _, want, next string) (bool, error) {
+	if r.raw != want {
+		return false, nil
+	}
+	r.raw = next
+	return true, nil
+}
+
+type svgHostingUpstream struct {
+	calls atomic.Int64
+}
+
+func (u *svgHostingUpstream) Do(req *http.Request, _ string, _ int64, _ int) (*http.Response, error) {
+	u.calls.Add(1)
+	body := `{"id":"msg_svg_hosting_1","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"<svg></svg>"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":120,"output_tokens":60}}`
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}, "x-request-id": []string{"req_svg_hosting_1"}},
+		Body:       io.NopCloser(bytes.NewBufferString(body)),
+		Request:    req,
+	}, nil
+}
+
+func (u *svgHostingUpstream) DoWithTLS(req *http.Request, proxyURL string, accountID int64, accountConcurrency int, _ *tlsfingerprint.Profile) (*http.Response, error) {
+	return u.Do(req, proxyURL, accountID, accountConcurrency)
+}
+
+func (u *svgHostingUpstream) Close() error { return nil }
+
+func TestGatewayHandler_HostingMessages_SVGSettlesToFrozenCard(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		userID  int64 = 700
+		groupID int64 = 500
+		cardID  int64 = 55
+	)
+	now := time.Now().UTC().Truncate(time.Second)
+	cfg := &config.Config{}
+	cfg.JWT.Secret = "svg-hosting-e2e-secret"
+	cfg.Default.RateMultiplier = 1
+	cfg.Gateway.MaxAccountSwitches = 3
+	cfg.Billing.InflightReservation = config.InflightReservationConfig{Enabled: true, TTLSeconds: 60, DefaultMaxTokens: 1024}
+
+	group := &service.Group{
+		ID:               groupID,
+		Hydrated:         true,
+		Name:             "Hosting SVG Test",
+		Platform:         service.PlatformAnthropic,
+		SubscriptionType: service.SubscriptionTypeHosting,
+		IsExclusive:      true,
+		Status:           service.StatusActive,
+		RateMultiplier:   1,
+	}
+	user := &service.User{ID: userID, Status: service.StatusActive, Concurrency: 10, Balance: 0, AllowedGroups: []int64{groupID}}
+	gid := groupID
+	apiKey := &service.APIKey{
+		ID:      900,
+		Key:     "sk-hosting-svg-e2e",
+		UserID:  userID,
+		User:    user,
+		GroupID: &gid,
+		Group:   group,
+		Status:  service.StatusAPIKeyActive,
+	}
+	account := &service.Account{
+		ID:          88,
+		Name:        "svg-upstream",
+		Platform:    service.PlatformAnthropic,
+		Type:        service.AccountTypeAPIKey,
+		Status:      service.StatusActive,
+		Schedulable: true,
+		Concurrency: 2,
+		CreatedAt:   now.Add(-time.Hour),
+		UpdatedAt:   now.Add(-time.Minute),
+		Credentials: map[string]any{"api_key": "sk-up-synthetic", "base_url": "https://api.anthropic.com"},
+	}
+
+	settingSvc := service.NewSettingService(&svgHostingSettingRepo{}, cfg)
+	st, err := settingSvc.ClaudeSupplyStatus(context.Background(), account)
+	require.NoError(t, err)
+	require.NoError(t, settingSvc.SetClaudeSupplyEnabled(context.Background(), account, 0, true, st.ReviewVersion, 1))
+
+	db := mockSelectRequestAdmissionDB(t, userID, cardID, 0, 10, 0, 100)
+	selector := &countingHostingSelector{inner: *hosting.NewRuntime(db)}
+	scopeCache := newHostingScopeCacheStub()
+	billingRepo := &capturingUsageBillingRepo{}
+	billingSvc := service.NewBillingService(cfg, nil)
+	concurrencySvc := service.NewConcurrencyService(&fakeConcurrencyCache{})
+	upstream := &svgHostingUpstream{}
+
+	gw := service.NewGatewayService(
+		&svgHostingAccountRepo{account: account},
+		&groupMapRepo{fakeGroupRepo: &fakeGroupRepo{}, groups: map[int64]*service.Group{groupID: group}},
+		nil,
+		billingRepo,
+		nil,
+		nil,
+		nil,
+		nil,
+		cfg,
+		nil,
+		concurrencySvc,
+		billingSvc,
+		nil,
+		nil,
+		nil,
+		upstream,
+		nil,
+		nil,
+		nil,
+		nil,
+		nil,
+		settingSvc,
+		nil,
+		nil,
+		service.NewModelPricingResolver(nil, billingSvc),
+		nil,
+		nil,
+		nil,
+	)
+	gw.SetHostingRuntime(selector)
+
+	apiKeySvc := service.NewAPIKeyService(&svgHostingAPIKeyRepo{key: apiKey}, nil, nil, nil, nil, nil, cfg)
+	billingCacheSvc := service.NewBillingCacheService(scopeCache, nil, nil, nil, nil, nil, cfg, nil)
+	t.Cleanup(billingCacheSvc.Stop)
+
+	h := &GatewayHandler{
+		gatewayService:      gw,
+		apiKeyService:       apiKeySvc,
+		billingCacheService: billingCacheSvc,
+		concurrencyHelper:   NewConcurrencyHelper(concurrencySvc, SSEPingFormatClaude, 0),
+		maxAccountSwitches:  3,
+		cfg:                 cfg,
+	}
+
+	svgBody := `{"model":"claude-sonnet-4-5","max_tokens":128,"messages":[{"role":"user","content":"Generate an SVG icon of a star."}]}`
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(svgBody))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+	h.CanonicalMessages(c, nil, nil)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Contains(t, rec.Body.String(), "msg_svg_hosting_1")
+	require.Equal(t, int64(1), selector.calls.Load(), "hosting admission must execute once before svgSupply")
+	require.Equal(t, int64(1), upstream.calls.Load(), "SVG supply must dispatch to upstream")
+	cmd := billingRepo.last()
+	require.NotNil(t, cmd, "SVG hosting request must settle atomically")
+	require.Equal(t, service.BillingTypeHosting, cmd.BillingType)
+	require.Nil(t, cmd.SubscriptionID)
+	require.Zero(t, cmd.BalanceCost)
+	require.Zero(t, cmd.SubscriptionCost)
+	require.Equal(t, cardID, cmd.HostingAdmission.CardID())
+	require.Nil(t, cmd.HostingScope.SubscriptionID)
+	require.Equal(t, 0, scopeCache.count("hosting:card:55"), "card inflight reservation must release after settlement")
+}

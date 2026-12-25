@@ -79,7 +79,7 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 		group, err := s.groupRepo.GetByIDLite(ctx, req.GroupID)
 		if err != nil || group == nil || group.ID != req.GroupID || !group.IsActive() || group.Platform != PlatformAnthropic ||
 			(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(req.TargetModel)) ||
-			group.IsSubscriptionType() != key.Group.IsSubscriptionType() ||
+			group.SubscriptionType != key.Group.SubscriptionType ||
 			group.ClaudeCodeOnly || group.RequireOAuthOnly || group.RequirePrivacySet || group.ProfitControlEnabled {
 			return ErrClaudeSupplyCustomerDenied
 		}
@@ -88,9 +88,9 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 				(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(requestedModel))) {
 			return ErrClaudeSupplyCustomerDenied
 		}
-		if purpose == ClaudeSupplySVGPurpose && (group.SubscriptionType != ingressKey.Group.SubscriptionType ||
+		if purpose == ClaudeSupplySVGPurpose && (ingressKey.Group == nil || group.SubscriptionType != ingressKey.Group.SubscriptionType ||
 			(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(requestedModel)) ||
-			!key.User.CanBindGroup(group.ID, group.IsExclusive) && !group.IsSubscriptionType()) {
+			!key.User.CanBindGroup(group.ID, group.IsExclusive || group.IsHostingType()) && !group.IsSubscriptionType()) {
 			return ErrClaudeSupplyCustomerDenied
 		}
 		key.Group = group
@@ -128,7 +128,7 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 				(key.Group.HasMonthlyLimit() && current.MonthlyUsageUSD >= *key.Group.MonthlyLimitUSD) {
 				return ErrClaudeSupplyCustomerDenied
 			}
-		} else if original != nil || !key.User.CanBindGroup(key.Group.ID, key.Group.IsExclusive) {
+		} else if original != nil || !key.User.CanBindGroup(key.Group.ID, key.Group.IsExclusive || key.Group.IsHostingType()) {
 			return ErrClaudeSupplyCustomerDenied
 		}
 		// Ingress already consumed the RPM admission token. Rechecking must not increment it.
@@ -142,7 +142,7 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 		return nil, nil
 	}
 	selector := NewClaudeSupplySelector(s.accountRepo, keys, s.concurrencyService, s.settingService, policy, nil)
-	selector.hostingKey, selector.hostingSubscription, selector.hostingGateway = ingressKey, original, s
+	selector.hostingGateway = s
 	selector.reasoning = reasoning
 	selector.reasoningNativeOnly = reasoning && input.System != nil
 	selector.identityThinkingLevel = geminiThinkingLevelFromClaudeThinking(input.Thinking)
@@ -205,7 +205,18 @@ func (s *BillingCacheService) checkFreshIdentityQuota(ctx context.Context, key *
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if sub == nil {
+	if key == nil || key.Group == nil {
+		return ErrClaudeSupplyCustomerDenied
+	}
+	if key.Group.IsHostingType() {
+		if sub != nil || key.GroupID == nil || *key.GroupID != key.Group.ID {
+			return ErrClaudeSupplyCustomerDenied
+		}
+		hc, ok := HostingRequestContextFromContext(ctx)
+		if !ok || !hc.Matches(key.UserID, *key.GroupID, key.ID) {
+			return ErrClaudeSupplyCustomerDenied
+		}
+	} else if sub == nil {
 		if key.Group.SubscriptionType != "" && key.Group.SubscriptionType != SubscriptionTypeStandard {
 			return ErrClaudeSupplyCustomerDenied
 		}
