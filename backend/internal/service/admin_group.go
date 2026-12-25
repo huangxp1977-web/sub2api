@@ -817,6 +817,8 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 
 	// 渠道缓存里存了 groupID → platform 的映射，改了平台要让它失效（见函数末尾）
 	previousPlatform := group.Platform
+	wasSubscription := group.IsSubscriptionType()
+	wasActiveHosting := group.IsHostingType() && group.Status == StatusActive
 
 	if input.Name != "" {
 		group.Name = input.Name
@@ -863,6 +865,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	// 订阅相关字段
 	if input.SubscriptionType != "" {
 		group.SubscriptionType = input.SubscriptionType
+	}
+	if wasSubscription && group.IsHostingType() {
+		return nil, infraerrors.BadRequest("HOSTING_CONVERSION_REQUIRED", "use convert-to-hosting endpoint to convert a subscription group to hosting")
 	}
 	// 限额字段：nil 表示不修改，负数表示"无限制"，0 表示"不允许用量"，正数表示具体限额。
 	if input.DailyLimitUSD != nil {
@@ -1131,6 +1136,12 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	group.CodexModelsManifestConfig = normalizeCodexModelsManifestConfig(group.Platform, group.CodexModelsManifestConfig)
 	if input.CodexModelsManifestConfig != nil {
 		if err := s.validateCodexModelsManifestConfig(ctx, id, group.CodexModelsManifestConfig); err != nil {
+			return nil, err
+		}
+	}
+
+	if group.IsHostingType() && group.Status == StatusActive && !wasActiveHosting && s.primaryDB != nil {
+		if err := s.guardHostingGroupActivation(ctx, id); err != nil {
 			return nil, err
 		}
 	}

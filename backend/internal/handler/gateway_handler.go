@@ -317,7 +317,7 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", streamStarted)
 			return
 		}
-		now := time.Now().UTC()
+		now := time.Now().UTC().Truncate(time.Microsecond)
 		frozen, decision, err := h.gatewayService.SelectHostingRequestAdmission(c.Request.Context(), subject.UserID, now)
 		if err != nil || !decision.Allowed {
 			status, errType, message, retryAfter := hostingAdmissionErrorDetails(decision, err, now)

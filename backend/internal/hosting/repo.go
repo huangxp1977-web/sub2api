@@ -402,9 +402,11 @@ func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 
 	// Use native time for missing/invalid assignments; for a valid assignment
 	// use effective time even if it moves the row out of this native window.
-	// The evidence arm is disjoint: u.created_at>=$4 cannot overlap arm 1.
-	// Explicit usage_at rows cover both cross-expiry and cross-window settlements;
-	// legacy hosting_record_v1 rows still require u.created_at>=c.expires_at.
+	// Arm 2 is strictly disjoint from arm 1's [$3, $4) native window:
+	// legacy hosting_record_v1 rows still require u.created_at>=$4 and
+	// u.created_at>=c.expires_at, while explicit usage_at rows cover any
+	// native timestamp outside [$3, $4) (both cross-expiry/late settlements
+	// and aligned-forward rows whose created_at < $3).
 	return `SELECT c.card_id AS card_id, c.expires_at AS expires_at,
 			u.subscription_id AS subscription_id, u.group_id AS group_id,
 			u.` + amountField + ` AS amount, t.usage_at IS NOT NULL AS assigned
@@ -418,7 +420,7 @@ func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 		FROM (` + lateEvidence + `) AS e
 		JOIN public.usage_logs u ON u.id=e.usage_log_id
 		JOIN hosting.card c ON c.card_id=e.card_id AND c.user_id=u.user_id` + recordEvidenceJoin("e.evidence_ref") + `
-		WHERE u.created_at>=$4::timestamptz AND (u.created_at>=c.expires_at OR e.usage_at IS NOT NULL) AND ` + ownerScope + `
+		WHERE ((u.created_at>=$4::timestamptz AND u.created_at>=c.expires_at) OR (e.usage_at IS NOT NULL AND (u.created_at<$3::timestamptz OR u.created_at>=$4::timestamptz))) AND ` + ownerScope + `
 			AND (` + assignedUsageTime("e.evidence_ref", "e.usage_at") + `) IS NOT NULL`
 }
 

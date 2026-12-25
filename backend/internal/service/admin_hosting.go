@@ -226,11 +226,19 @@ func (s *adminServiceImpl) PublishHostingPolicy(ctx context.Context, input Publi
 	if s.hostingRuntime == nil {
 		return nil, infraerrors.ServiceUnavailable("HOSTING_RUNTIME_UNAVAILABLE", "hosting runtime is not configured")
 	}
-	if math.IsNaN(input.Capacity5hUSD) || math.IsInf(input.Capacity5hUSD, 0) || input.Capacity5hUSD <= 0 {
-		return nil, infraerrors.BadRequest("INVALID_POLICY_CAPACITY", "capacity_5h_usd must be a positive finite number")
+	// Match hosting.validPolicyCapacity bounds ([0.00000000005, 1e10)) so unusable
+	// versions are rejected at publish time with 400.
+	const (
+		minHostingPolicyCapacityUSD = 0.00000000005
+		maxHostingPolicyCapacityUSD = 1e10
+	)
+	if math.IsNaN(input.Capacity5hUSD) || math.IsInf(input.Capacity5hUSD, 0) ||
+		input.Capacity5hUSD < minHostingPolicyCapacityUSD || input.Capacity5hUSD >= maxHostingPolicyCapacityUSD {
+		return nil, infraerrors.BadRequest("INVALID_POLICY_CAPACITY", "capacity_5h_usd must be finite and within [0.00000000005, 1e10)")
 	}
-	if math.IsNaN(input.Capacity7dUSD) || math.IsInf(input.Capacity7dUSD, 0) || input.Capacity7dUSD <= 0 {
-		return nil, infraerrors.BadRequest("INVALID_POLICY_CAPACITY", "capacity_7d_usd must be a positive finite number")
+	if math.IsNaN(input.Capacity7dUSD) || math.IsInf(input.Capacity7dUSD, 0) ||
+		input.Capacity7dUSD < minHostingPolicyCapacityUSD || input.Capacity7dUSD >= maxHostingPolicyCapacityUSD {
+		return nil, infraerrors.BadRequest("INVALID_POLICY_CAPACITY", "capacity_7d_usd must be finite and within [0.00000000005, 1e10)")
 	}
 	evidenceRef := strings.TrimSpace(input.EvidenceRef)
 	if evidenceRef == "" {
@@ -663,6 +671,98 @@ func (s *adminServiceImpl) ConvertGroupToHosting(ctx context.Context, groupID in
 		UserID:                input.UserID,
 		SubscriptionPreserved: true,
 	}, nil
+}
+
+// guardHostingGroupActivation enforces hosting invariants before UpdateGroup
+// transitions a group into active hosting state (standard -> hosting on an
+// active group, or inactive -> active on a hosting group).
+// Lock order matches ConvertGroupToHosting and AddGroupToAllowedGroups:
+//   groups (FOR UPDATE) -> users (ORDER BY id FOR UPDATE).
+func (s *adminServiceImpl) guardHostingGroupActivation(ctx context.Context, groupID int64) error {
+	tx, err := s.primaryDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return fmt.Errorf("begin guard hosting group activation tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		lockedGroupID    int64
+		lockedStatus     string
+		lockedSubType    string
+	)
+	if err := tx.QueryRowContext(ctx,
+		`SELECT id, status, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+		groupID,
+	).Scan(&lockedGroupID, &lockedStatus, &lockedSubType); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrGroupNotFound
+		}
+		return fmt.Errorf("lock group for hosting activation: %w", err)
+	}
+	if lockedSubType == SubscriptionTypeSubscription {
+		return infraerrors.BadRequest("HOSTING_CONVERSION_REQUIRED", "use convert-to-hosting endpoint to convert a subscription group to hosting")
+	}
+
+	var hasFallbackRef bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM groups
+		WHERE deleted_at IS NULL
+		  AND id <> $1
+		  AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+	)`, groupID).Scan(&hasFallbackRef); err != nil {
+		return fmt.Errorf("check fallback references to group: %w", err)
+	}
+	if hasFallbackRef {
+		return infraerrors.Conflict("GROUP_REFERENCED_AS_FALLBACK", "group is referenced as a fallback target by another group")
+	}
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM users
+		WHERE id IN (SELECT user_id FROM user_allowed_groups WHERE group_id = $1)
+		  AND deleted_at IS NULL
+		ORDER BY id
+		FOR UPDATE`,
+		groupID,
+	)
+	if err != nil {
+		return fmt.Errorf("lock users for hosting activation: %w", err)
+	}
+	lockedUserIDs := make([]int64, 0)
+	for rows.Next() {
+		var uid int64
+		if scanErr := rows.Scan(&uid); scanErr != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan locked user id: %w", scanErr)
+		}
+		lockedUserIDs = append(lockedUserIDs, uid)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("iterate locked user ids: %w", err)
+	}
+	_ = rows.Close()
+
+	if len(lockedUserIDs) > 0 {
+		var hasOtherActiveHosting bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM user_allowed_groups uag
+			JOIN groups g ON g.id = uag.group_id
+			WHERE uag.user_id = ANY($1)
+			  AND uag.group_id <> $2
+			  AND g.deleted_at IS NULL
+			  AND g.status = $3
+			  AND g.subscription_type = $4
+		)`, pq.Array(lockedUserIDs), groupID, StatusActive, SubscriptionTypeHosting).Scan(&hasOtherActiveHosting); err != nil {
+			return fmt.Errorf("check existing active hosting groups: %w", err)
+		}
+		if hasOtherActiveHosting {
+			return ErrUserHostingGroupLimitExceeded
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit guard hosting group activation tx: %w", err)
+	}
+	return nil
 }
 
 // ensureAtMostOneActiveHostingGroup rejects full-slice AllowedGroups payloads

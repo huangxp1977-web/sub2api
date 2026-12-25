@@ -1172,3 +1172,100 @@ func TestPhase2E2E_OrdinarySubscriptionGroupRemainsPureUpstream(t *testing.T) {
 	var pqErr *pq.Error
 	require.True(t, errors.As(err, &pqErr) && pqErr.Code == "42501", "expected 42501 from hosting.card, got %v", err)
 }
+
+// 7. Aligned-forward settlement where u.created_at < B.StartsAt and a.usage_at == B.StartsAt
+// must remain visible in WindowUsed, CheckAdmission, and PreviewRequestWindows.
+func TestPhase2E2E_AlignedForwardUsageWithCreatedAtBeforeWindowStartPG(t *testing.T) {
+	ctx := context.Background()
+	db, rt, now := bootstrapPhase2TempDB(t, "s7_align_fwd")
+
+	userID := seedPhase2User(t, ctx, db, "s7@t.local", 0)
+	groupID := seedPhase2Group(t, ctx, db, "hosting-s7", service.PlatformAnthropic, service.SubscriptionTypeHosting)
+	keyID := seedPhase2APIKey(t, ctx, db, userID, groupID)
+	accID := seedPhase2Account(t, ctx, db, "acc-s7")
+
+	plan := "phase2-s7"
+	eff := now.Add(-24 * time.Hour)
+	exp := now.Add(29 * 24 * time.Hour)
+	card, err := rt.CreateCard(ctx, hosting.Card{UserID: userID, Ordinal: 1, PlanCode: &plan, EffectiveAt: eff, ExpiresAt: &exp, EvidenceRef: "e2e:s7:card1"})
+	require.NoError(t, err)
+	_, err = rt.PublishPolicy(ctx, hosting.PolicyVersion{
+		PlanCode:      plan,
+		Capacity5hUSD: 30,
+		Capacity7dUSD: 200,
+		EffectiveAt:   eff,
+		PublishedBy:   "e2e-admin",
+		EvidenceRef:   "e2e:s7:policy",
+	})
+	require.NoError(t, err)
+
+	// Admit Request A before Request B while no windows are open yet.
+	tA := now
+	tB := now.Add(2 * time.Minute)
+	frozenA, decA, err := rt.SelectRequestAdmission(ctx, userID, tA)
+	require.NoError(t, err)
+	require.True(t, decA.Allowed)
+	frozenB, decB, err := rt.SelectRequestAdmission(ctx, userID, tB)
+	require.NoError(t, err)
+	require.True(t, decB.Allowed)
+	require.Equal(t, card.CardID, frozenA.CardID())
+	require.Equal(t, card.CardID, frozenB.CardID())
+
+	// Request B settles first ($5), opening window B starting at tB.
+	scope := hosting.RequestWindowScope{UserID: userID, SubscriptionID: nil, GroupID: groupID}
+	logB := seedPhase2UsageLog(t, ctx, db, userID, keyID, accID, &groupID, nil, service.BillingTypeHosting, "s7-req-b", 5, tB.Add(time.Second))
+	resB := settlePhase2HostingLog(t, ctx, db, scope, logB, frozenB)
+	require.Equal(t, hosting.AttrAssigned, resB.Status)
+	require.Empty(t, resB.FiveHour.PendingReason)
+	require.Empty(t, resB.SevenDay.PendingReason)
+
+	// Request A's native created_at is strictly before B.StartsAt (tB); settling A
+	// aligns usage_at forward to tB while keeping public.usage_logs.created_at < tB.
+	aCreatedAt := tA.Add(time.Second)
+	require.True(t, aCreatedAt.Before(tB))
+	logA := seedPhase2UsageLog(t, ctx, db, userID, keyID, accID, &groupID, nil, service.BillingTypeHosting, "s7-req-a", 7, aCreatedAt)
+	resA := settlePhase2HostingLog(t, ctx, db, scope, logA, frozenA)
+	require.Equal(t, hosting.AttrAssigned, resA.Status)
+	require.Equal(t, resB.FiveHour.WindowID, resA.FiveHour.WindowID)
+	require.Equal(t, resB.SevenDay.WindowID, resA.SevenDay.WindowID)
+	require.Empty(t, resA.FiveHour.PendingReason)
+	require.Empty(t, resA.SevenDay.PendingReason)
+
+	var gotUsageAt, gotCreatedAt time.Time
+	require.NoError(t, db.QueryRowContext(ctx,
+		`SELECT a.usage_at, u.created_at
+		 FROM hosting.usage_attribution a JOIN public.usage_logs u ON u.id = a.usage_log_id
+		 WHERE a.usage_log_id = $1`, logA).Scan(&gotUsageAt, &gotCreatedAt))
+	require.True(t, gotUsageAt.Equal(tB), "expected aligned usage_at=%s, got %s", tB, gotUsageAt)
+	require.True(t, gotCreatedAt.Equal(aCreatedAt), "expected unchanged created_at=%s, got %s", aCreatedAt, gotCreatedAt)
+	require.True(t, gotCreatedAt.Before(tB))
+
+	// All three read paths must include Request A ($7) + Request B ($5) = $12 without duplication.
+	used5h, err := rt.WindowUsed(ctx, card.CardID, tB, tB.Add(hosting.Period5h), hosting.AmountField)
+	require.NoError(t, err)
+	require.InDelta(t, 12.0, used5h, 1e-9)
+
+	used7d, err := rt.WindowUsed(ctx, card.CardID, tB, tB.Add(hosting.Period7d), hosting.AmountField)
+	require.NoError(t, err)
+	require.InDelta(t, 12.0, used7d, 1e-9)
+
+	checkAt := tB.Add(10 * time.Minute)
+	adm, err := rt.CheckAdmission(ctx, card.CardID, checkAt)
+	require.NoError(t, err)
+	require.True(t, adm.Allowed)
+	require.Empty(t, adm.PendingReasons)
+	require.False(t, adm.FiveHour.Pending)
+	require.InDelta(t, 12.0, adm.FiveHour.UsedUSD, 1e-9)
+	require.InDelta(t, 18.0, adm.FiveHour.RemainingUSD, 1e-9)
+	require.False(t, adm.SevenDay.Pending)
+	require.InDelta(t, 12.0, adm.SevenDay.UsedUSD, 1e-9)
+	require.InDelta(t, 188.0, adm.SevenDay.RemainingUSD, 1e-9)
+
+	preview, err := rt.PreviewRequestWindows(ctx, scope, card.CardID, checkAt)
+	require.NoError(t, err)
+	require.Equal(t, hosting.RequestWindowReady, preview.Status)
+	require.InDelta(t, 12.0, preview.FiveHour.UsedUSD, 1e-9)
+	require.InDelta(t, 18.0, preview.FiveHour.RemainingUSD, 1e-9)
+	require.InDelta(t, 12.0, preview.SevenDay.UsedUSD, 1e-9)
+	require.InDelta(t, 188.0, preview.SevenDay.RemainingUSD, 1e-9)
+}

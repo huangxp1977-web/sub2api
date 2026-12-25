@@ -258,7 +258,11 @@ func TestAdminHosting_PublishAndListPolicies(t *testing.T) {
 		cases := []PublishHostingPolicyInput{
 			{PlanCode: "default", Capacity5hUSD: 0, Capacity7dUSD: 200, EvidenceRef: "ev"},
 			{PlanCode: "default", Capacity5hUSD: -1, Capacity7dUSD: 200, EvidenceRef: "ev"},
+			{PlanCode: "default", Capacity5hUSD: 0.00000000004, Capacity7dUSD: 200, EvidenceRef: "ev"},
+			{PlanCode: "default", Capacity5hUSD: 1e10, Capacity7dUSD: 200, EvidenceRef: "ev"},
 			{PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 0, EvidenceRef: "ev"},
+			{PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 0.00000000004, EvidenceRef: "ev"},
+			{PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 1e10, EvidenceRef: "ev"},
 			{PlanCode: "default", Capacity5hUSD: math.NaN(), Capacity7dUSD: 200, EvidenceRef: "ev"},
 			{PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: math.Inf(1), EvidenceRef: "ev"},
 			{PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 200, EvidenceRef: "   "},
@@ -855,5 +859,157 @@ func TestAdminUser_RejectsMultipleActiveHostingGroups(t *testing.T) {
 	t.Run("ensureAtMostOneActiveHostingGroup allows duplicates and disabled hosting group", func(t *testing.T) {
 		err := svc.ensureAtMostOneActiveHostingGroup(context.Background(), []int64{101, 101, 103})
 		require.NoError(t, err)
+	})
+}
+
+func TestAdminGroup_UpdateGroup_HostingTransitionGuards(t *testing.T) {
+	t.Run("rejects subscription to hosting directly with 400", func(t *testing.T) {
+		subGroup := &Group{
+			ID:               301,
+			Name:             "sub-group",
+			Platform:         PlatformAnthropic,
+			Status:           StatusActive,
+			RateMultiplier:   1,
+			SubscriptionType: SubscriptionTypeSubscription,
+		}
+		repo := newHostingIsolationGroupRepo(subGroup)
+		svc := &adminServiceImpl{groupRepo: repo}
+
+		_, err := svc.UpdateGroup(context.Background(), subGroup.ID, &UpdateGroupInput{
+			SubscriptionType: SubscriptionTypeHosting,
+		})
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_CONVERSION_REQUIRED", infraerrors.Reason(err))
+		require.Nil(t, repo.updated)
+	})
+
+	t.Run("rejects standard to hosting when referenced as fallback with 409", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		stdGroup := &Group{
+			ID:               302,
+			Name:             "std-group",
+			Platform:         PlatformAnthropic,
+			Status:           StatusActive,
+			RateMultiplier:   1,
+			SubscriptionType: SubscriptionTypeStandard,
+		}
+		repo := newHostingIsolationGroupRepo(stdGroup)
+		svc := &adminServiceImpl{groupRepo: repo, primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT id, status, subscription_type FROM groups WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
+			WithArgs(int64(302)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subscription_type"}).
+				AddRow(int64(302), StatusActive, SubscriptionTypeStandard))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(302)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectRollback()
+
+		_, err = svc.UpdateGroup(context.Background(), stdGroup.ID, &UpdateGroupInput{
+			SubscriptionType: SubscriptionTypeHosting,
+		})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "GROUP_REFERENCED_AS_FALLBACK", infraerrors.Reason(err))
+		require.Nil(t, repo.updated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rejects inactive to active hosting group when a holder already has another active hosting group", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		inactiveHosting := &Group{
+			ID:               303,
+			Name:             "hosting-inactive",
+			Platform:         PlatformAnthropic,
+			Status:           StatusDisabled,
+			RateMultiplier:   1,
+			IsExclusive:      true,
+			SubscriptionType: SubscriptionTypeHosting,
+		}
+		repo := newHostingIsolationGroupRepo(inactiveHosting)
+		svc := &adminServiceImpl{groupRepo: repo, primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT id, status, subscription_type FROM groups WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
+			WithArgs(int64(303)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subscription_type"}).
+				AddRow(int64(303), StatusDisabled, SubscriptionTypeHosting))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(303)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`(?s)SELECT id FROM users\s+WHERE id IN \(SELECT user_id FROM user_allowed_groups WHERE group_id = \$1\)\s+AND deleted_at IS NULL\s+ORDER BY id\s+FOR UPDATE`).
+			WithArgs(int64(303)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)).AddRow(int64(15)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM user_allowed_groups uag\s+JOIN groups g ON g\.id = uag\.group_id\s+WHERE uag\.user_id = ANY\(\$1\)\s+AND uag\.group_id <> \$2\s+AND g\.deleted_at IS NULL\s+AND g\.status = \$3\s+AND g\.subscription_type = \$4\s*\)`).
+			WithArgs(pq.Array([]int64{7, 15}), int64(303), StatusActive, SubscriptionTypeHosting).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectRollback()
+
+		_, err = svc.UpdateGroup(context.Background(), inactiveHosting.ID, &UpdateGroupInput{
+			Status: StatusActive,
+		})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "USER_HOSTING_GROUP_LIMIT_EXCEEDED", infraerrors.Reason(err))
+		require.Nil(t, repo.updated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("allows standard to hosting activation when guards pass and clears peak rate fields", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		stdGroup := &Group{
+			ID:                 304,
+			Name:               "std-to-hosting",
+			Platform:           PlatformAnthropic,
+			Status:             StatusActive,
+			RateMultiplier:     1,
+			SubscriptionType:   SubscriptionTypeStandard,
+			PeakRateEnabled:    true,
+			PeakStart:          "09:00",
+			PeakEnd:            "18:00",
+			PeakRateMultiplier: 2.0,
+		}
+		repo := newHostingIsolationGroupRepo(stdGroup)
+		svc := &adminServiceImpl{groupRepo: repo, primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT id, status, subscription_type FROM groups WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
+			WithArgs(int64(304)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "status", "subscription_type"}).
+				AddRow(int64(304), StatusActive, SubscriptionTypeStandard))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(304)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`(?s)SELECT id FROM users\s+WHERE id IN \(SELECT user_id FROM user_allowed_groups WHERE group_id = \$1\)\s+AND deleted_at IS NULL\s+ORDER BY id\s+FOR UPDATE`).
+			WithArgs(int64(304)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM user_allowed_groups uag\s+JOIN groups g ON g\.id = uag\.group_id\s+WHERE uag\.user_id = ANY\(\$1\)\s+AND uag\.group_id <> \$2\s+AND g\.deleted_at IS NULL\s+AND g\.status = \$3\s+AND g\.subscription_type = \$4\s*\)`).
+			WithArgs(pq.Array([]int64{7}), int64(304), StatusActive, SubscriptionTypeHosting).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectCommit()
+
+		updated, err := svc.UpdateGroup(context.Background(), stdGroup.ID, &UpdateGroupInput{
+			SubscriptionType: SubscriptionTypeHosting,
+		})
+		require.NoError(t, err)
+		require.True(t, updated.IsHostingType())
+		require.True(t, updated.IsExclusive)
+		require.False(t, updated.PeakRateEnabled)
+		require.Empty(t, updated.PeakStart)
+		require.Empty(t, updated.PeakEnd)
+		require.Equal(t, 1.0, updated.PeakRateMultiplier)
+		require.NotNil(t, repo.updated)
+		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }
