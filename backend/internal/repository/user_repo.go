@@ -1399,12 +1399,30 @@ func emailAliasUniquenessLockKey(email string) string {
 }
 
 func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int64, groupID int64) error {
-	client := clientFromContext(ctx, r.client)
+	// Acquire a transaction before reading group metadata so a concurrent
+	// subscription -> hosting or inactive -> active transition cannot slip past
+	// the single-active-hosting-group check.
+	// Lock order: groups (FOR SHARE) -> users (FOR UPDATE). Any flow that
+	// converts a group to hosting while touching user_allowed_groups must take
+	// the group row lock before locking user rows to avoid deadlocks.
+	var ownedTx *dbent.Tx
+	exec := clientFromContext(ctx, r.client)
+	if dbent.TxFromContext(ctx) == nil {
+		tx, txErr := r.client.Tx(ctx)
+		if txErr == nil {
+			ownedTx = tx
+			defer func() { _ = ownedTx.Rollback() }()
+			exec = ownedTx.Client()
+		} else if !errors.Is(txErr, dbent.ErrTxStarted) {
+			return txErr
+		}
+	}
+
 	var subscriptionType, status string
 	groupErr := scanSingleRow(
 		ctx,
-		client,
-		`SELECT subscription_type, status FROM groups WHERE id = $1 AND deleted_at IS NULL`,
+		exec,
+		`SELECT subscription_type, status FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE`,
 		[]any{groupID},
 		&subscriptionType,
 		&status,
@@ -1413,21 +1431,8 @@ func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int
 		return groupErr
 	}
 
-	var ownedTx *dbent.Tx
-	exec := client
 	if groupErr == nil && subscriptionType == service.SubscriptionTypeHosting && status == service.StatusActive {
-		if dbent.TxFromContext(ctx) == nil {
-			tx, txErr := r.client.Tx(ctx)
-			if txErr == nil {
-				ownedTx = tx
-				defer func() { _ = ownedTx.Rollback() }()
-				exec = ownedTx.Client()
-			} else if !errors.Is(txErr, dbent.ErrTxStarted) {
-				return txErr
-			}
-		}
-
-		// Serialize concurrent hosting group grants for the same user.
+		// Serialize concurrent active hosting group grants for the same user.
 		var lockedUserID int64
 		if lockErr := scanSingleRow(
 			ctx,
@@ -1439,39 +1444,26 @@ func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int
 			return lockErr
 		}
 
-		recheckErr := scanSingleRow(
+		var hasOtherActiveHosting bool
+		if checkErr := scanSingleRow(
 			ctx,
 			exec,
-			`SELECT subscription_type, status FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE`,
-			[]any{groupID},
-			&subscriptionType,
-			&status,
-		)
-		if recheckErr != nil && !errors.Is(recheckErr, sql.ErrNoRows) {
-			return recheckErr
+			`SELECT EXISTS (
+				SELECT 1 FROM user_allowed_groups uag
+				JOIN groups g ON g.id = uag.group_id
+				WHERE uag.user_id = $1
+				  AND uag.group_id <> $2
+				  AND g.deleted_at IS NULL
+				  AND g.status = $3
+				  AND g.subscription_type = $4
+			)`,
+			[]any{userID, groupID, service.StatusActive, service.SubscriptionTypeHosting},
+			&hasOtherActiveHosting,
+		); checkErr != nil {
+			return checkErr
 		}
-		if recheckErr == nil && subscriptionType == service.SubscriptionTypeHosting && status == service.StatusActive {
-			var hasOtherActiveHosting bool
-			if checkErr := scanSingleRow(
-				ctx,
-				exec,
-				`SELECT EXISTS (
-					SELECT 1 FROM user_allowed_groups uag
-					JOIN groups g ON g.id = uag.group_id
-					WHERE uag.user_id = $1
-					  AND uag.group_id <> $2
-					  AND g.deleted_at IS NULL
-					  AND g.status = $3
-					  AND g.subscription_type = $4
-				)`,
-				[]any{userID, groupID, service.StatusActive, service.SubscriptionTypeHosting},
-				&hasOtherActiveHosting,
-			); checkErr != nil {
-				return checkErr
-			}
-			if hasOtherActiveHosting {
-				return service.ErrUserHostingGroupLimitExceeded
-			}
+		if hasOtherActiveHosting {
+			return service.ErrUserHostingGroupLimitExceeded
 		}
 	}
 
