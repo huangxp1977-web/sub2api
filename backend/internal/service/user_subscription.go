@@ -13,22 +13,17 @@ type UserSubscription struct {
 	UserID  int64
 	GroupID int64
 
-	// Request-local immutable ownership, copied at admission; never persisted as subscription state.
-	ServiceCardAccountID *int64
-
 	StartsAt  time.Time
 	ExpiresAt time.Time
 	Status    string
 
-	FiveHourWindowStart *time.Time
-	DailyWindowStart    *time.Time
-	WeeklyWindowStart   *time.Time
-	MonthlyWindowStart  *time.Time
+	DailyWindowStart   *time.Time
+	WeeklyWindowStart  *time.Time
+	MonthlyWindowStart *time.Time
 
-	FiveHourUsageUSD float64
-	DailyUsageUSD    float64
-	WeeklyUsageUSD   float64
-	MonthlyUsageUSD  float64
+	DailyUsageUSD   float64
+	WeeklyUsageUSD  float64
+	MonthlyUsageUSD float64
 
 	AssignedBy *int64
 	AssignedAt time.Time

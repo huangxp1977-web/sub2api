@@ -90,13 +90,6 @@ var (
 			return 0
 		end
 		local cost = tonumber(ARGV[1])
-		local now = tonumber(redis.call('TIME')[1])
-		local start = tonumber(redis.call('HGET', KEYS[1], 'five_hour_window_start') or '0')
-		if start == 0 or start + 18000 <= now then
-			redis.call('HSET', KEYS[1], 'five_hour_usage', cost, 'five_hour_window_start', now)
-		else
-			redis.call('HINCRBYFLOAT', KEYS[1], 'five_hour_usage', cost)
-		end
 		redis.call('HINCRBYFLOAT', KEYS[1], 'daily_usage', cost)
 		redis.call('HINCRBYFLOAT', KEYS[1], 'weekly_usage', cost)
 		redis.call('HINCRBYFLOAT', KEYS[1], 'monthly_usage', cost)
@@ -180,13 +173,6 @@ func (c *billingCache) InvalidateUserBalance(ctx context.Context, userID int64) 
 	return c.rdb.Del(ctx, key).Err()
 }
 
-func subscriptionWindowUnix(t *time.Time) int64 {
-	if t == nil {
-		return 0
-	}
-	return t.Unix()
-}
-
 func (c *billingCache) GetSubscriptionCache(ctx context.Context, userID, groupID int64) (*service.SubscriptionCacheData, error) {
 	key := billingSubKey(userID, groupID)
 	result, err := c.rdb.HGetAll(ctx, key).Result()
@@ -201,11 +187,6 @@ func (c *billingCache) GetSubscriptionCache(ctx context.Context, userID, groupID
 
 func (c *billingCache) parseSubscriptionCache(data map[string]string) (*service.SubscriptionCacheData, error) {
 	result := &service.SubscriptionCacheData{}
-	result.FiveHourUsage, _ = strconv.ParseFloat(data["five_hour_usage"], 64)
-	if n, err := strconv.ParseInt(data["five_hour_window_start"], 10, 64); err == nil && n > 0 {
-		t := time.Unix(n, 0)
-		result.FiveHourWindowStart = &t
-	}
 
 	result.Status = data[subFieldStatus]
 	if result.Status == "" {
@@ -246,14 +227,12 @@ func (c *billingCache) SetSubscriptionCache(ctx context.Context, userID, groupID
 	key := billingSubKey(userID, groupID)
 
 	fields := map[string]any{
-		subFieldStatus:           data.Status,
-		subFieldExpiresAt:        data.ExpiresAt.Unix(),
-		"five_hour_usage":        data.FiveHourUsage,
-		"five_hour_window_start": subscriptionWindowUnix(data.FiveHourWindowStart),
-		subFieldDailyUsage:       data.DailyUsage,
-		subFieldWeeklyUsage:      data.WeeklyUsage,
-		subFieldMonthlyUsage:     data.MonthlyUsage,
-		subFieldVersion:          data.Version,
+		subFieldStatus:       data.Status,
+		subFieldExpiresAt:    data.ExpiresAt.Unix(),
+		subFieldDailyUsage:   data.DailyUsage,
+		subFieldWeeklyUsage:  data.WeeklyUsage,
+		subFieldMonthlyUsage: data.MonthlyUsage,
+		subFieldVersion:      data.Version,
 	}
 
 	pipe := c.rdb.Pipeline()

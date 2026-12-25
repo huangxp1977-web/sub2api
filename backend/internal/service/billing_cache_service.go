@@ -41,14 +41,12 @@ var (
 
 // subscriptionCacheData 订阅缓存数据结构（内部使用）
 type subscriptionCacheData struct {
-	Status              string
-	ExpiresAt           time.Time
-	FiveHourUsage       float64
-	FiveHourWindowStart *time.Time
-	DailyUsage          float64
-	WeeklyUsage         float64
-	MonthlyUsage        float64
-	Version             int64
+	Status       string
+	ExpiresAt    time.Time
+	DailyUsage   float64
+	WeeklyUsage  float64
+	MonthlyUsage float64
+	Version      int64
 }
 
 // 缓存写入任务类型
@@ -445,27 +443,23 @@ func (s *BillingCacheService) GetSubscriptionStatus(ctx context.Context, userID,
 
 func (s *BillingCacheService) convertFromPortsData(data *SubscriptionCacheData) *subscriptionCacheData {
 	return &subscriptionCacheData{
-		Status:              data.Status,
-		ExpiresAt:           data.ExpiresAt,
-		FiveHourUsage:       data.FiveHourUsage,
-		FiveHourWindowStart: data.FiveHourWindowStart,
-		DailyUsage:          data.DailyUsage,
-		WeeklyUsage:         data.WeeklyUsage,
-		MonthlyUsage:        data.MonthlyUsage,
-		Version:             data.Version,
+		Status:       data.Status,
+		ExpiresAt:    data.ExpiresAt,
+		DailyUsage:   data.DailyUsage,
+		WeeklyUsage:  data.WeeklyUsage,
+		MonthlyUsage: data.MonthlyUsage,
+		Version:      data.Version,
 	}
 }
 
 func (s *BillingCacheService) convertToPortsData(data *subscriptionCacheData) *SubscriptionCacheData {
 	return &SubscriptionCacheData{
-		Status:              data.Status,
-		ExpiresAt:           data.ExpiresAt,
-		FiveHourUsage:       data.FiveHourUsage,
-		FiveHourWindowStart: data.FiveHourWindowStart,
-		DailyUsage:          data.DailyUsage,
-		WeeklyUsage:         data.WeeklyUsage,
-		MonthlyUsage:        data.MonthlyUsage,
-		Version:             data.Version,
+		Status:       data.Status,
+		ExpiresAt:    data.ExpiresAt,
+		DailyUsage:   data.DailyUsage,
+		WeeklyUsage:  data.WeeklyUsage,
+		MonthlyUsage: data.MonthlyUsage,
+		Version:      data.Version,
 	}
 }
 
@@ -477,14 +471,12 @@ func (s *BillingCacheService) getSubscriptionFromDB(ctx context.Context, userID,
 	}
 
 	return &subscriptionCacheData{
-		Status:              sub.Status,
-		ExpiresAt:           sub.ExpiresAt,
-		FiveHourUsage:       sub.FiveHourUsageUSD,
-		FiveHourWindowStart: sub.FiveHourWindowStart,
-		DailyUsage:          sub.DailyUsageUSD,
-		WeeklyUsage:         sub.WeeklyUsageUSD,
-		MonthlyUsage:        sub.MonthlyUsageUSD,
-		Version:             sub.UpdatedAt.Unix(),
+		Status:       sub.Status,
+		ExpiresAt:    sub.ExpiresAt,
+		DailyUsage:   sub.DailyUsageUSD,
+		WeeklyUsage:  sub.WeeklyUsageUSD,
+		MonthlyUsage: sub.MonthlyUsageUSD,
+		Version:      sub.UpdatedAt.Unix(),
 	}, nil
 }
 
@@ -767,19 +759,6 @@ func (s *BillingCacheService) CheckBillingEligibility(ctx context.Context, user 
 	isSubscriptionMode := group != nil && group.IsSubscriptionType() && subscription != nil
 
 	if isSubscriptionMode {
-		if group.Platform == PlatformAnthropic && apiKey != nil {
-			if validator, ok := s.subRepo.(interface {
-				ResolveServiceCardKey(context.Context, int64, int64) (*int64, error)
-			}); ok {
-				// Admission is repeated by some handlers; preserve the original snapshot.
-				if subscription.ServiceCardAccountID == nil {
-					card, err := validator.ResolveServiceCardKey(ctx, subscription.ID, apiKey.ID)
-					if err == nil && card != nil {
-						subscription.ServiceCardAccountID = card
-					}
-				}
-			}
-		}
 		if err := s.checkSubscriptionEligibility(ctx, user.ID, group, subscription); err != nil {
 			return err
 		}
@@ -825,7 +804,6 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
 		return nil, nil
 	}
-	group = subscriptionQuotaGroup(subscription, group)
 	subscriptionBill := group != nil && group.IsSubscriptionType() && subscription != nil
 	if !subscriptionBill {
 		balance, err := s.GetUserBalance(ctx, user.ID)
@@ -841,7 +819,7 @@ func (s *BillingCacheService) ReserveFixedCharge(ctx context.Context, user *User
 		return nil, err
 	}
 	var subscriptionPending, apiKeyPending float64
-	if subscriptionBill && (group.HasFiveHourLimit() || group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit()) {
+	if subscriptionBill && (group.HasDailyLimit() || group.HasWeeklyLimit() || group.HasMonthlyLimit()) {
 		res, subscriptionPending = s.reserveInflightScope(ctx, res, user.ID, inflightSubscriptionScope(subscription.ID), amount)
 	}
 	if apiKey != nil && (apiKey.Quota > 0 || apiKey.HasRateLimits()) {
@@ -869,9 +847,6 @@ func (s *BillingCacheService) checkFixedChargeSubscription(ctx context.Context, 
 	subData, err := read(ctx, userID, group.ID)
 	if err != nil {
 		return ErrBillingServiceUnavailable.WithCause(err)
-	}
-	if group.HasFiveHourLimit() && subData.fiveHourUsageAt(time.Now())+pending > *group.FiveHourLimitUSD {
-		return ErrFiveHourLimitExceeded
 	}
 	if group.HasDailyLimit() && subData.DailyUsage+pending > *group.DailyLimitUSD {
 		return ErrDailyLimitExceeded
@@ -1069,12 +1044,8 @@ func (s *BillingCacheService) checkBalanceEligibility(ctx context.Context, userI
 
 // checkSubscriptionEligibility 检查订阅模式资格
 func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, userID int64, group *Group, subscription *UserSubscription) error {
-	group = subscriptionQuotaGroup(subscription, group)
 	// 获取订阅缓存数据
 	subData, err := s.GetSubscriptionStatus(ctx, userID, group.ID)
-	if group.HasFiveHourLimit() && s.subRepo != nil {
-		subData, err = s.getSubscriptionFromDB(ctx, userID, group.ID)
-	}
 	if err != nil {
 		if s.circuitBreaker != nil {
 			s.circuitBreaker.OnFailure(err)
@@ -1097,9 +1068,6 @@ func (s *BillingCacheService) checkSubscriptionEligibility(ctx context.Context, 
 	}
 
 	// 检查限额（使用传入的Group限额配置）
-	if group.HasFiveHourLimit() && subData.fiveHourUsageAt(time.Now()) >= *group.FiveHourLimitUSD {
-		return ErrFiveHourLimitExceeded
-	}
 	if group.HasDailyLimit() && subData.DailyUsage >= *group.DailyLimitUSD {
 		return ErrDailyLimitExceeded
 	}

@@ -23,7 +23,7 @@ import (
 
 // This catches loss or accidental renumbering of the production cache migration:
 // existing production databases record the file under 254, while upstream 0.2.21
-// had the same SQL under 250. The four custom 250-253 files have independent checksums.
+// had the same SQL under 250.
 func TestCacheWriteMigrationRetainsProductionFilenameAndChecksums(t *testing.T) {
 	production, err := fs.ReadFile(migrations.FS, "254_openai_cache_write_ttl.sql")
 	require.NoError(t, err, "existing production migration filename must remain present")
@@ -33,18 +33,6 @@ func TestCacheWriteMigrationRetainsProductionFilenameAndChecksums(t *testing.T) 
 
 	productionHash := sha256.Sum256(production)
 	require.Equal(t, "c470116c49042425f5663c421f0aea2a6aa6eae75b7e489dc95c12fc303562b2", hex.EncodeToString(productionHash[:]))
-	wantCustom := map[string]string{
-		"250_subscription_five_hour.sql":      "cab1e4fad538cce2ae842081bb8369be2531fbb5fc9cc1d100b2f4b3b3ec171c",
-		"251_service_card_ledger.sql":         "f2a5a50736186258903a714d47df3f92e47ed477aabee0487edf44c0593d8374",
-		"252_service_card_snapshots.sql":      "124338a3c9b8444093ed25397bc4eb2d306d5eb30cd118315788bd0f36047cc7",
-		"253_service_term_initialization.sql": "f8479c2b9d3c5c6347c7e5793e01180d4881c5da32ba81bb7d46ac36f2b52b7c",
-	}
-	for name, want := range wantCustom {
-		content, err := fs.ReadFile(migrations.FS, name)
-		require.NoError(t, err, name)
-		sum := sha256.Sum256(content)
-		require.Equal(t, want, hex.EncodeToString(sum[:]), name)
-	}
 }
 
 // This catches a fresh-install regression: with the same SQL shipped under both
@@ -157,11 +145,11 @@ func openReconciliationDB(t *testing.T, dsn string) *sql.DB {
 	return db
 }
 
-// TestApplyMigrations_ReconciliationLedgerScenarios covers the four upgrade
-// paths on real PostgreSQL: a fresh schema, custom history through 253,
-// production history recorded under 254, and upstream history recorded under
-// 250. The fixture uses the real migration runner against only the numbered
-// reconciliation migrations, not a mocked runner or a synthetic SQL parser.
+// TestApplyMigrations_ReconciliationLedgerScenarios covers the upgrade
+// paths on real PostgreSQL: a fresh schema, production history recorded under
+// 254, and upstream history recorded under 250. The fixture uses the real
+// migration runner against only the numbered reconciliation migrations, not a
+// mocked runner or a synthetic SQL parser.
 func TestApplyMigrations_ReconciliationLedgerScenarios(t *testing.T) {
 	dsn := migrationReconciliationDSN(t)
 	full := reconciliationMigrationFS(t, reconciliationMigrationNames...)
@@ -184,8 +172,6 @@ func TestApplyMigrations_ReconciliationLedgerScenarios(t *testing.T) {
 		name    string
 		applied []string
 	}{
-		{name: "custom history through 253 upgrades", applied: []string{
-			"250_subscription_five_hour.sql", "251_service_card_ledger.sql", "252_service_card_snapshots.sql", "253_service_term_initialization.sql"}},
 		{name: "existing production 254 ledger row remains unchanged", applied: []string{"254_openai_cache_write_ttl.sql"}},
 		{name: "upstream history with cache migration recorded under 250 upgrades", applied: []string{"250_openai_cache_write_ttl.sql"}},
 	} {
@@ -233,10 +219,6 @@ func TestApplyMigrations_ReconciliationLedgerScenarios(t *testing.T) {
 
 var reconciliationMigrationNames = []string{
 	"250_openai_cache_write_ttl.sql",
-	"250_subscription_five_hour.sql",
-	"251_service_card_ledger.sql",
-	"252_service_card_snapshots.sql",
-	"253_service_term_initialization.sql",
 	"254_openai_cache_write_ttl.sql",
 }
 
@@ -292,9 +274,6 @@ func requireReconciliationColumns(t *testing.T, db *sql.DB) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, column := range []struct{ table, name string }{
-		{"groups", "five_hour_limit_usd"},
-		{"user_subscriptions", "five_hour_window_start"},
-		{"user_subscriptions", "service_term_initialized_at"},
 		{"usage_logs", "cache_creation_30m_tokens"},
 		{"usage_logs", "cache_creation_12h_tokens"},
 		{"channel_model_pricing", "cache_write_12h_price"},
@@ -303,7 +282,4 @@ func requireReconciliationColumns(t *testing.T, db *sql.DB) {
 		require.NoError(t, db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 AND column_name=$2)`, column.table, column.name).Scan(&exists), column)
 		require.True(t, exists, "missing %s.%s after reconciliation migrations", column.table, column.name)
 	}
-	var cardsTable bool
-	require.NoError(t, db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name='subscription_service_card_usage')`).Scan(&cardsTable))
-	require.True(t, cardsTable, "service card ledger table missing")
 }

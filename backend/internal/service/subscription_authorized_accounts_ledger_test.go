@@ -27,10 +27,10 @@ func ledgerTestNear(t *testing.T, got, want float64) {
 }
 func ledgerTestSub() authorizedLedgerSubscription {
 	now := ledgerTestNow()
-	five, week := now.Add(-time.Hour), now.Add(-48*time.Hour)
-	return authorizedLedgerSubscription{ID: 1, GroupID: 2, StartsAt: now.Add(-20 * 24 * time.Hour), ExpiresAt: now.Add(10 * 24 * time.Hour), FiveStart: &five, WeekStart: &week, FiveLimit: ledgerFloat(40), WeekLimit: ledgerFloat(280), FiveCounter: 99, WeekCounter: 99,
+	week := now.Add(-48 * time.Hour)
+	return authorizedLedgerSubscription{ID: 1, GroupID: 2, StartsAt: now.Add(-20 * 24 * time.Hour), ExpiresAt: now.Add(10 * 24 * time.Hour), WeekStart: &week, WeekLimit: ledgerFloat(280), WeekCounter: 99,
 		Cards:   []authorizedLedgerCard{{ID: 3, Name: "one@example.test", Platform: "anthropic", Status: "active"}, {ID: 4, Name: "two@example.test", Platform: "anthropic", Status: "error"}},
-		Buckets: []authorizedLedgerBucket{{CardID: ledgerInt(3), Requests: 10, Total: 40, Actual: 20, FiveRequests: 1, FiveTotal: 2, FiveActual: 1, WeekRequests: 4, WeekTotal: 12, WeekActual: 6}, {CardID: ledgerInt(4), Requests: 20, Total: 80, Actual: 40, FiveRequests: 2, FiveTotal: 4, FiveActual: 2, WeekRequests: 8, WeekTotal: 24, WeekActual: 12}, {Requests: 5, Total: 30, Actual: 15, FiveRequests: 1, FiveTotal: 8, FiveActual: 4, WeekRequests: 3, WeekTotal: 18, WeekActual: 9}}}
+		Buckets: []authorizedLedgerBucket{{CardID: ledgerInt(3), Requests: 10, Total: 40, Actual: 20, WeekRequests: 4, WeekTotal: 12, WeekActual: 6}, {CardID: ledgerInt(4), Requests: 20, Total: 80, Actual: 40, WeekRequests: 8, WeekTotal: 24, WeekActual: 12}, {Requests: 5, Total: 30, Actual: 15, WeekRequests: 3, WeekTotal: 18, WeekActual: 9}}}
 }
 
 func TestAuthorizedLedgerMultiCardProjection(t *testing.T) {
@@ -46,7 +46,9 @@ func TestAuthorizedLedgerMultiCardProjection(t *testing.T) {
 	ledgerTestNear(t, s.CumulativeValueUSD, 150)
 	ledgerTestNear(t, s.CumulativeActualCostUSD, 75)
 	ledgerTestNear(t, *a.SevenDay.LimitUSD, 140)
-	ledgerTestNear(t, *b.FiveHour.LimitUSD, 20)
+	if a.FiveHour != nil || b.FiveHour != nil || s.FiveHour != nil || s.UnassignedUsage.FiveHour != nil {
+		t.Fatal("five_hour must be nil on pure official schema")
+	}
 	ledgerTestNear(t, *a.SevenDay.UsageUSD, 6)
 	ledgerTestNear(t, *b.SevenDay.UsageUSD, 12)
 	ledgerTestNear(t, *s.SevenDay.UsageUSD, 27)
@@ -61,11 +63,14 @@ func TestAuthorizedLedgerMultiCardProjection(t *testing.T) {
 	if b.Status != "error" || s.AccountCount != 2 {
 		t.Fatal("error-status card excluded")
 	}
-	if s.FiveHour.UsageCostField != "actual_cost" || !*s.CounterComparison["seven_day"].Discrepancy {
+	if s.SevenDay.UsageCostField != "actual_cost" || !*s.CounterComparison["seven_day"].Discrepancy {
 		t.Fatal("cost field or counter discrepancy missing")
 	}
+	if _, hasFive := s.CounterComparison["five_hour"]; hasFive {
+		t.Fatal("five_hour counter comparison must be omitted on pure official schema")
+	}
 	ledgerTestNear(t, *s.CounterComparison["seven_day"].DeltaUSD, 72)
-	if *a.FiveHour.ResetsAt != sub.FiveStart.Add(5*time.Hour).Format(time.RFC3339Nano) || a.FiveHour.RemainingSeconds != 14400 {
+	if *a.SevenDay.ResetsAt != sub.WeekStart.Add(7*24*time.Hour).Format(time.RFC3339Nano) {
 		t.Fatal("fake reset/countdown")
 	}
 	if s.CumulativeScope != "service_period" || s.CumulativeRequests != 35 {
@@ -196,21 +201,21 @@ func TestAuthorizedLedgerPostgres(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	ctx := context.Background()
 	fixtures := `
- CREATE TEMP TABLE groups(id bigint,deleted_at timestamptz,status text,five_hour_limit_enabled bool,five_hour_limit_usd numeric,weekly_limit_usd numeric);
- CREATE TEMP TABLE user_subscriptions(id bigint,user_id bigint,group_id bigint,starts_at timestamptz,expires_at timestamptz,status text,deleted_at timestamptz,five_hour_window_start timestamptz,weekly_window_start timestamptz,five_hour_usage_usd numeric,weekly_usage_usd numeric);
+ CREATE TEMP TABLE groups(id bigint,deleted_at timestamptz,status text,weekly_limit_usd numeric);
+ CREATE TEMP TABLE user_subscriptions(id bigint,user_id bigint,group_id bigint,starts_at timestamptz,expires_at timestamptz,status text,deleted_at timestamptz,weekly_window_start timestamptz,weekly_usage_usd numeric);
  CREATE TEMP TABLE user_allowed_groups(user_id bigint,group_id bigint);
  CREATE TEMP TABLE accounts(id bigint,name text,platform text,status text,deleted_at timestamptz,schedulable bool,credentials jsonb,extra jsonb);
  CREATE TEMP TABLE account_groups(account_id bigint,group_id bigint);
  CREATE TEMP TABLE usage_logs(id bigint,user_id bigint,group_id bigint,subscription_id bigint,account_id bigint,created_at timestamptz,total_cost numeric,actual_cost numeric);
- INSERT INTO groups VALUES (2,NULL,'active',true,40,280),(4,NULL,'active',true,20,140),(6,NULL,'active',true,20,140),(7,NULL,'active',true,20,140),(8,NULL,'active',true,20,140),(9,NULL,'active',true,20,140);
+ INSERT INTO groups VALUES (2,NULL,'active',280),(4,NULL,'active',140),(6,NULL,'active',140),(7,NULL,'active',140),(8,NULL,'active',140),(9,NULL,'active',140);
  INSERT INTO user_subscriptions VALUES
- (1,2,2,'2026-11-01','2026-12-01','active',NULL,'2026-11-12 11:00Z','2026-11-10',7,50),
- (2,3,4,'2026-11-01','2026-12-01','active',NULL,'2026-11-12 11:00Z','2026-11-10',1,1),
- (3,2,6,'2026-11-01','2026-12-01','active',NULL,NULL,NULL,0,0),
- (4,2,7,'2026-10-01','2026-11-12 12:00Z','active',NULL,NULL,NULL,0,0),
- (5,2,8,'2026-11-13','2026-12-13','active',NULL,NULL,NULL,0,0),
- (6,2,9,'2026-11-01','2026-12-01','cancelled',NULL,NULL,NULL,0,0),
- (90,2,2,'2026-11-05','2026-11-06','expired','2026-11-07',NULL,NULL,0,0);
+ (1,2,2,'2026-11-01','2026-12-01','active',NULL,'2026-11-10',50),
+ (2,3,4,'2026-11-01','2026-12-01','active',NULL,'2026-11-10',1),
+ (3,2,6,'2026-11-01','2026-12-01','active',NULL,NULL,0),
+ (4,2,7,'2026-10-01','2026-11-12 12:00Z','active',NULL,NULL,0),
+ (5,2,8,'2026-11-13','2026-12-13','active',NULL,NULL,0),
+ (6,2,9,'2026-11-01','2026-12-01','cancelled',NULL,NULL,0),
+ (90,2,2,'2026-11-05','2026-11-06','expired','2026-11-07',NULL,0);
  INSERT INTO user_allowed_groups VALUES (2,2),(2,4),(3,4),(2,7),(2,8),(2,9);
  INSERT INTO accounts VALUES
  (3,'one','anthropic','active',NULL,true,'{}','{}'),(4,'two','anthropic','error',NULL,false,'{}','{}'),
@@ -247,7 +252,7 @@ func TestAuthorizedLedgerPostgres(t *testing.T) {
 		for rows.Next() {
 			var s authorizedLedgerSubscription
 			var c, b []byte
-			if err := rows.Scan(&s.ID, &s.GroupID, &s.StartsAt, &s.ExpiresAt, &s.FiveStart, &s.WeekStart, &s.FiveLimit, &s.WeekLimit, &s.FiveCounter, &s.WeekCounter, &c, &b); err != nil {
+			if err := rows.Scan(&s.ID, &s.GroupID, &s.StartsAt, &s.ExpiresAt, &s.WeekStart, &s.WeekLimit, &s.WeekCounter, &c, &b); err != nil {
 				t.Fatal(err)
 			}
 			if err := json.Unmarshal(c, &s.Cards); err != nil {
@@ -275,7 +280,9 @@ func TestAuthorizedLedgerPostgres(t *testing.T) {
 	ledgerTestNear(t, s.CumulativeValueUSD, 156)
 	ledgerTestNear(t, s.CumulativeActualCostUSD, 78)
 	ledgerTestNear(t, *s.SevenDay.UsageUSD, 56)
-	ledgerTestNear(t, *s.FiveHour.UsageUSD, 21)
+	if s.FiveHour != nil {
+		t.Fatalf("five_hour must be nil on pure official schema: %+v", s.FiveHour)
+	}
 	ledgerTestNear(t, s.UnassignedUsage.ServicePeriod.ActualCostUSD, 15)
 	if len(out.Accounts) != 2 || *out.Accounts[0].CumulativeRequests != 4 || *out.Accounts[1].CumulativeRequests != 2 {
 		t.Fatalf("native attribution failed: %+v", out.Accounts)

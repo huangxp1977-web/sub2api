@@ -331,12 +331,8 @@ func buildUsageBillingCommand(requestID string, usageLog *UsageLog, p *postUsage
 	// user-specific) rate multiplier consumes subscription quota at the expected
 	// speed. TotalCost remains the raw (pre-multiplier) value; downstream guards
 	// on "> 0" still correctly skip free subscriptions (RateMultiplier == 0).
-	if p.IsSubscriptionBill && p.Subscription != nil {
+	if p.IsSubscriptionBill && p.Subscription != nil && p.Cost.TotalCost > 0 {
 		cmd.SubscriptionID = &p.Subscription.ID
-		if p.Subscription.ServiceCardAccountID != nil {
-			card := *p.Subscription.ServiceCardAccountID
-			cmd.ServiceCardAccountID = &card
-		}
 		cmd.SubscriptionCost = p.Cost.ActualCost
 	} else if p.Cost.ActualCost > 0 {
 		cmd.BalanceCost = p.Cost.ActualCost
@@ -367,9 +363,6 @@ func applyUsageBilling(ctx context.Context, requestID string, usageLog *UsageLog
 	if cmd == nil || cmd.RequestID == "" || repo == nil {
 		if p.SimpleModeKeyRateLimitOnly {
 			return false, ErrSimpleModeKeyRateLimitBillingUnavailable
-		}
-		if p.IsSubscriptionBill && p.Subscription != nil && p.Subscription.ServiceCardAccountID != nil {
-			return false, errors.New("atomic service-card billing unavailable")
 		}
 		// The legacy path is only a fallback for standard billing. Simple mode
 		// must retain request-id deduplication and never bill other balances.

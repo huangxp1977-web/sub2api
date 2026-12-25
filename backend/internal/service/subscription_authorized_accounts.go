@@ -111,8 +111,7 @@ type AuthorizedAccountsUsageProjection struct {
 // unique historical subscription (including soft-deleted historical records).
 const authorizedAccountsLedgerQuery = `
 WITH entitled AS (
- SELECT us.*, CASE WHEN g.five_hour_limit_enabled THEN g.five_hour_limit_usd END AS five_limit,
-        g.weekly_limit_usd AS week_limit
+ SELECT us.*, g.weekly_limit_usd AS week_limit
  FROM user_subscriptions us JOIN groups g ON g.id=us.group_id
  WHERE us.user_id=$1 AND us.status='active' AND us.deleted_at IS NULL
    AND us.starts_at <= $2 AND us.expires_at > $2
@@ -144,16 +143,13 @@ WITH entitled AS (
 ), buckets AS (
  SELECT l.sub_id, l.card_id,
  count(*) AS requests, COALESCE(sum(l.total_cost),0) AS total, COALESCE(sum(l.actual_cost),0) AS actual,
- count(*) FILTER (WHERE l.created_at>=e.five_hour_window_start AND l.created_at<e.five_hour_window_start+interval '5 hours') AS five_requests,
- COALESCE(sum(l.total_cost) FILTER (WHERE l.created_at>=e.five_hour_window_start AND l.created_at<e.five_hour_window_start+interval '5 hours'),0) AS five_total,
- COALESCE(sum(l.actual_cost) FILTER (WHERE l.created_at>=e.five_hour_window_start AND l.created_at<e.five_hour_window_start+interval '5 hours'),0) AS five_actual,
  count(*) FILTER (WHERE l.created_at>=e.weekly_window_start AND l.created_at<e.weekly_window_start+interval '7 days') AS week_requests,
  COALESCE(sum(l.total_cost) FILTER (WHERE l.created_at>=e.weekly_window_start AND l.created_at<e.weekly_window_start+interval '7 days'),0) AS week_total,
  COALESCE(sum(l.actual_cost) FILTER (WHERE l.created_at>=e.weekly_window_start AND l.created_at<e.weekly_window_start+interval '7 days'),0) AS week_actual
  FROM attributed l JOIN entitled e ON e.id=l.sub_id GROUP BY l.sub_id,l.card_id
 )
-SELECT e.id,e.group_id,e.starts_at,e.expires_at,e.five_hour_window_start,e.weekly_window_start,
- e.five_limit,e.week_limit,e.five_hour_usage_usd,e.weekly_usage_usd,
+SELECT e.id,e.group_id,e.starts_at,e.expires_at,e.weekly_window_start,
+ e.week_limit,e.weekly_usage_usd,
  COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.id) FROM cards c WHERE c.sub_id=e.id),'[]'::jsonb),
  COALESCE((SELECT jsonb_agg(to_jsonb(b)) FROM buckets b WHERE b.sub_id=e.id),'[]'::jsonb)
 FROM entitled e ORDER BY e.id`
@@ -172,22 +168,19 @@ type authorizedLedgerBucket struct {
 	Requests     int64   `json:"requests"`
 	Total        float64 `json:"total"`
 	Actual       float64 `json:"actual"`
-	FiveRequests int64   `json:"five_requests"`
-	FiveTotal    float64 `json:"five_total"`
-	FiveActual   float64 `json:"five_actual"`
 	WeekRequests int64   `json:"week_requests"`
 	WeekTotal    float64 `json:"week_total"`
 	WeekActual   float64 `json:"week_actual"`
 }
 
 type authorizedLedgerSubscription struct {
-	ID, GroupID              int64
-	StartsAt, ExpiresAt      time.Time
-	FiveStart, WeekStart     *time.Time
-	FiveLimit, WeekLimit     *float64
-	FiveCounter, WeekCounter float64
-	Cards                    []authorizedLedgerCard
-	Buckets                  []authorizedLedgerBucket
+	ID, GroupID         int64
+	StartsAt, ExpiresAt time.Time
+	WeekStart           *time.Time
+	WeekLimit           *float64
+	WeekCounter         float64
+	Cards               []authorizedLedgerCard
+	Buckets             []authorizedLedgerBucket
 }
 
 // Compatibility wrapper: callers wanting the mother-card ledger must use the
@@ -217,7 +210,7 @@ func (s *SubscriptionService) ListAuthorizedAccountsUsageProjection(ctx context.
 	for rows.Next() {
 		var sub authorizedLedgerSubscription
 		var cards, buckets []byte
-		if err := rows.Scan(&sub.ID, &sub.GroupID, &sub.StartsAt, &sub.ExpiresAt, &sub.FiveStart, &sub.WeekStart, &sub.FiveLimit, &sub.WeekLimit, &sub.FiveCounter, &sub.WeekCounter, &cards, &buckets); err != nil {
+		if err := rows.Scan(&sub.ID, &sub.GroupID, &sub.StartsAt, &sub.ExpiresAt, &sub.WeekStart, &sub.WeekLimit, &sub.WeekCounter, &cards, &buckets); err != nil {
 			return nil, fmt.Errorf("scan authorized ledger: %w", err)
 		}
 		if err := json.Unmarshal(cards, &sub.Cards); err != nil {
@@ -291,18 +284,12 @@ func addLedgerBucket(a *authorizedLedgerBucket, b authorizedLedgerBucket) {
 	a.Requests += b.Requests
 	a.Total += b.Total
 	a.Actual += b.Actual
-	a.FiveRequests += b.FiveRequests
-	a.FiveTotal += b.FiveTotal
-	a.FiveActual += b.FiveActual
 	a.WeekRequests += b.WeekRequests
 	a.WeekTotal += b.WeekTotal
 	a.WeekActual += b.WeekActual
 }
 func bucketPeriod(b authorizedLedgerBucket) LedgerPeriodUsage {
 	return LedgerPeriodUsage{b.Requests, b.Total, b.Actual}
-}
-func bucketFive(b authorizedLedgerBucket) LedgerPeriodUsage {
-	return LedgerPeriodUsage{b.FiveRequests, b.FiveTotal, b.FiveActual}
 }
 func bucketWeek(b authorizedLedgerBucket) LedgerPeriodUsage {
 	return LedgerPeriodUsage{b.WeekRequests, b.WeekTotal, b.WeekActual}
@@ -343,18 +330,17 @@ func projectAuthorizedLedger(subs []authorizedLedgerSubscription, target *int64,
 			}
 		}
 		count := int64(len(sub.Cards))
-		five := ledgerWindow(sub.FiveStart, 5*time.Hour, now, sub.FiveLimit, total.Requests, sub.FiveCounter, bucketFive(total), "subscription")
 		week := ledgerWindow(sub.WeekStart, 7*24*time.Hour, now, sub.WeekLimit, total.Requests, sub.WeekCounter, bucketWeek(total), "subscription")
-		summary := AuthorizedSubscriptionSummary{SubscriptionID: sub.ID, GroupID: sub.GroupID, StartsAt: sub.StartsAt.UTC().Format(time.RFC3339Nano), ExpiresAt: sub.ExpiresAt.UTC().Format(time.RFC3339Nano), AccountCount: count, CumulativeRequests: total.Requests, CumulativeValueUSD: total.Total, CumulativeActualCostUSD: total.Actual, CumulativeScope: "service_period", LedgerCoverage: "retained_ledger_only", AttributionComplete: unassigned.Requests == 0, FiveHour: five, SevenDay: week,
-			UnassignedUsage:   LedgerUnassignedUsage{Reason: "historical_card_ownership_unavailable", ServicePeriod: bucketPeriod(unassigned), FiveHour: ledgerWindow(sub.FiveStart, 5*time.Hour, now, nil, total.Requests, sub.FiveCounter, bucketFive(unassigned), "unassigned"), SevenDay: ledgerWindow(sub.WeekStart, 7*24*time.Hour, now, nil, total.Requests, sub.WeekCounter, bucketWeek(unassigned), "unassigned")},
-			CounterComparison: map[string]LedgerCounterComparison{"five_hour": ledgerCounter(sub.FiveCounter, five), "seven_day": ledgerCounter(sub.WeekCounter, week)}}
+		summary := AuthorizedSubscriptionSummary{SubscriptionID: sub.ID, GroupID: sub.GroupID, StartsAt: sub.StartsAt.UTC().Format(time.RFC3339Nano), ExpiresAt: sub.ExpiresAt.UTC().Format(time.RFC3339Nano), AccountCount: count, CumulativeRequests: total.Requests, CumulativeValueUSD: total.Total, CumulativeActualCostUSD: total.Actual, CumulativeScope: "service_period", LedgerCoverage: "retained_ledger_only", AttributionComplete: unassigned.Requests == 0, FiveHour: nil, SevenDay: week,
+			UnassignedUsage:   LedgerUnassignedUsage{Reason: "historical_card_ownership_unavailable", ServicePeriod: bucketPeriod(unassigned), FiveHour: nil, SevenDay: ledgerWindow(sub.WeekStart, 7*24*time.Hour, now, nil, total.Requests, sub.WeekCounter, bucketWeek(unassigned), "unassigned")},
+			CounterComparison: map[string]LedgerCounterComparison{"seven_day": ledgerCounter(sub.WeekCounter, week)}}
 		out.SubscriptionSummaries = append(out.SubscriptionSummaries, summary)
 		for _, c := range sub.Cards {
 			if target != nil && c.ID != *target {
 				continue
 			}
 			b := byCard[c.ID]
-			out.Accounts = append(out.Accounts, UserAuthorizedAccountUsage{AccountID: c.ID, SubscriptionID: sub.ID, GroupID: sub.GroupID, Name: strings.TrimSpace(c.Name), Platform: c.Platform, Status: c.Status, PlanType: c.PlanType, SubscriptionCreatedAt: c.SubscriptionCreatedAt, CumulativeRequests: ledgerInt(b.Requests), CumulativeValueUSD: ledgerFloat(b.Total), CumulativeActualCostUSD: ledgerFloat(b.Actual), CumulativeScope: "service_period", FiveHour: ledgerWindow(sub.FiveStart, 5*time.Hour, now, cardLedgerLimit(sub.FiveLimit, count), total.Requests, sub.FiveCounter, bucketFive(b), "card_attributed"), SevenDay: ledgerWindow(sub.WeekStart, 7*24*time.Hour, now, cardLedgerLimit(sub.WeekLimit, count), total.Requests, sub.WeekCounter, bucketWeek(b), "card_attributed"), Source: "retained_subscription_ledger"})
+			out.Accounts = append(out.Accounts, UserAuthorizedAccountUsage{AccountID: c.ID, SubscriptionID: sub.ID, GroupID: sub.GroupID, Name: strings.TrimSpace(c.Name), Platform: c.Platform, Status: c.Status, PlanType: c.PlanType, SubscriptionCreatedAt: c.SubscriptionCreatedAt, CumulativeRequests: ledgerInt(b.Requests), CumulativeValueUSD: ledgerFloat(b.Total), CumulativeActualCostUSD: ledgerFloat(b.Actual), CumulativeScope: "service_period", FiveHour: nil, SevenDay: ledgerWindow(sub.WeekStart, 7*24*time.Hour, now, cardLedgerLimit(sub.WeekLimit, count), total.Requests, sub.WeekCounter, bucketWeek(b), "card_attributed"), Source: "retained_subscription_ledger"})
 		}
 	}
 	return out

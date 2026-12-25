@@ -252,34 +252,6 @@ func (_c *GroupCreate) SetNillableSubscriptionType(v *string) *GroupCreate {
 	return _c
 }
 
-// SetFiveHourLimitEnabled sets the "five_hour_limit_enabled" field.
-func (_c *GroupCreate) SetFiveHourLimitEnabled(v bool) *GroupCreate {
-	_c.mutation.SetFiveHourLimitEnabled(v)
-	return _c
-}
-
-// SetNillableFiveHourLimitEnabled sets the "five_hour_limit_enabled" field if the given value is not nil.
-func (_c *GroupCreate) SetNillableFiveHourLimitEnabled(v *bool) *GroupCreate {
-	if v != nil {
-		_c.SetFiveHourLimitEnabled(*v)
-	}
-	return _c
-}
-
-// SetFiveHourLimitUsd sets the "five_hour_limit_usd" field.
-func (_c *GroupCreate) SetFiveHourLimitUsd(v float64) *GroupCreate {
-	_c.mutation.SetFiveHourLimitUsd(v)
-	return _c
-}
-
-// SetNillableFiveHourLimitUsd sets the "five_hour_limit_usd" field if the given value is not nil.
-func (_c *GroupCreate) SetNillableFiveHourLimitUsd(v *float64) *GroupCreate {
-	if v != nil {
-		_c.SetFiveHourLimitUsd(*v)
-	}
-	return _c
-}
-
 // SetDailyLimitUsd sets the "daily_limit_usd" field.
 func (_c *GroupCreate) SetDailyLimitUsd(v float64) *GroupCreate {
 	_c.mutation.SetDailyLimitUsd(v)
@@ -1153,10 +1125,6 @@ func (_c *GroupCreate) defaults() error {
 		v := group.DefaultSubscriptionType
 		_c.mutation.SetSubscriptionType(v)
 	}
-	if _, ok := _c.mutation.FiveHourLimitEnabled(); !ok {
-		v := group.DefaultFiveHourLimitEnabled
-		_c.mutation.SetFiveHourLimitEnabled(v)
-	}
 	if _, ok := _c.mutation.DefaultValidityDays(); !ok {
 		v := group.DefaultDefaultValidityDays
 		_c.mutation.SetDefaultValidityDays(v)
@@ -1369,14 +1337,6 @@ func (_c *GroupCreate) check() error {
 	if v, ok := _c.mutation.SubscriptionType(); ok {
 		if err := group.SubscriptionTypeValidator(v); err != nil {
 			return &ValidationError{Name: "subscription_type", err: fmt.Errorf(`ent: validator failed for field "Group.subscription_type": %w`, err)}
-		}
-	}
-	if _, ok := _c.mutation.FiveHourLimitEnabled(); !ok {
-		return &ValidationError{Name: "five_hour_limit_enabled", err: errors.New(`ent: missing required field "Group.five_hour_limit_enabled"`)}
-	}
-	if v, ok := _c.mutation.FiveHourLimitUsd(); ok {
-		if err := group.FiveHourLimitUsdValidator(v); err != nil {
-			return &ValidationError{Name: "five_hour_limit_usd", err: fmt.Errorf(`ent: validator failed for field "Group.five_hour_limit_usd": %w`, err)}
 		}
 	}
 	if _, ok := _c.mutation.DefaultValidityDays(); !ok {
@@ -1607,14 +1567,6 @@ func (_c *GroupCreate) createSpec() (*Group, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.SubscriptionType(); ok {
 		_spec.SetField(group.FieldSubscriptionType, field.TypeString, value)
 		_node.SubscriptionType = value
-	}
-	if value, ok := _c.mutation.FiveHourLimitEnabled(); ok {
-		_spec.SetField(group.FieldFiveHourLimitEnabled, field.TypeBool, value)
-		_node.FiveHourLimitEnabled = value
-	}
-	if value, ok := _c.mutation.FiveHourLimitUsd(); ok {
-		_spec.SetField(group.FieldFiveHourLimitUsd, field.TypeFloat64, value)
-		_node.FiveHourLimitUsd = &value
 	}
 	if value, ok := _c.mutation.DailyLimitUsd(); ok {
 		_spec.SetField(group.FieldDailyLimitUsd, field.TypeFloat64, value)
@@ -2181,42 +2133,6 @@ func (u *GroupUpsert) SetSubscriptionType(v string) *GroupUpsert {
 // UpdateSubscriptionType sets the "subscription_type" field to the value that was provided on create.
 func (u *GroupUpsert) UpdateSubscriptionType() *GroupUpsert {
 	u.SetExcluded(group.FieldSubscriptionType)
-	return u
-}
-
-// SetFiveHourLimitEnabled sets the "five_hour_limit_enabled" field.
-func (u *GroupUpsert) SetFiveHourLimitEnabled(v bool) *GroupUpsert {
-	u.Set(group.FieldFiveHourLimitEnabled, v)
-	return u
-}
-
-// UpdateFiveHourLimitEnabled sets the "five_hour_limit_enabled" field to the value that was provided on create.
-func (u *GroupUpsert) UpdateFiveHourLimitEnabled() *GroupUpsert {
-	u.SetExcluded(group.FieldFiveHourLimitEnabled)
-	return u
-}
-
-// SetFiveHourLimitUsd sets the "five_hour_limit_usd" field.
-func (u *GroupUpsert) SetFiveHourLimitUsd(v float64) *GroupUpsert {
-	u.Set(group.FieldFiveHourLimitUsd, v)
-	return u
-}
-
-// UpdateFiveHourLimitUsd sets the "five_hour_limit_usd" field to the value that was provided on create.
-func (u *GroupUpsert) UpdateFiveHourLimitUsd() *GroupUpsert {
-	u.SetExcluded(group.FieldFiveHourLimitUsd)
-	return u
-}
-
-// AddFiveHourLimitUsd adds v to the "five_hour_limit_usd" field.
-func (u *GroupUpsert) AddFiveHourLimitUsd(v float64) *GroupUpsert {
-	u.Add(group.FieldFiveHourLimitUsd, v)
-	return u
-}
-
-// ClearFiveHourLimitUsd clears the value of the "five_hour_limit_usd" field.
-func (u *GroupUpsert) ClearFiveHourLimitUsd() *GroupUpsert {
-	u.SetNull(group.FieldFiveHourLimitUsd)
 	return u
 }
 
@@ -3391,48 +3307,6 @@ func (u *GroupUpsertOne) SetSubscriptionType(v string) *GroupUpsertOne {
 func (u *GroupUpsertOne) UpdateSubscriptionType() *GroupUpsertOne {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateSubscriptionType()
-	})
-}
-
-// SetFiveHourLimitEnabled sets the "five_hour_limit_enabled" field.
-func (u *GroupUpsertOne) SetFiveHourLimitEnabled(v bool) *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.SetFiveHourLimitEnabled(v)
-	})
-}
-
-// UpdateFiveHourLimitEnabled sets the "five_hour_limit_enabled" field to the value that was provided on create.
-func (u *GroupUpsertOne) UpdateFiveHourLimitEnabled() *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.UpdateFiveHourLimitEnabled()
-	})
-}
-
-// SetFiveHourLimitUsd sets the "five_hour_limit_usd" field.
-func (u *GroupUpsertOne) SetFiveHourLimitUsd(v float64) *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.SetFiveHourLimitUsd(v)
-	})
-}
-
-// AddFiveHourLimitUsd adds v to the "five_hour_limit_usd" field.
-func (u *GroupUpsertOne) AddFiveHourLimitUsd(v float64) *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.AddFiveHourLimitUsd(v)
-	})
-}
-
-// UpdateFiveHourLimitUsd sets the "five_hour_limit_usd" field to the value that was provided on create.
-func (u *GroupUpsertOne) UpdateFiveHourLimitUsd() *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.UpdateFiveHourLimitUsd()
-	})
-}
-
-// ClearFiveHourLimitUsd clears the value of the "five_hour_limit_usd" field.
-func (u *GroupUpsertOne) ClearFiveHourLimitUsd() *GroupUpsertOne {
-	return u.Update(func(s *GroupUpsert) {
-		s.ClearFiveHourLimitUsd()
 	})
 }
 
@@ -4921,48 +4795,6 @@ func (u *GroupUpsertBulk) SetSubscriptionType(v string) *GroupUpsertBulk {
 func (u *GroupUpsertBulk) UpdateSubscriptionType() *GroupUpsertBulk {
 	return u.Update(func(s *GroupUpsert) {
 		s.UpdateSubscriptionType()
-	})
-}
-
-// SetFiveHourLimitEnabled sets the "five_hour_limit_enabled" field.
-func (u *GroupUpsertBulk) SetFiveHourLimitEnabled(v bool) *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.SetFiveHourLimitEnabled(v)
-	})
-}
-
-// UpdateFiveHourLimitEnabled sets the "five_hour_limit_enabled" field to the value that was provided on create.
-func (u *GroupUpsertBulk) UpdateFiveHourLimitEnabled() *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.UpdateFiveHourLimitEnabled()
-	})
-}
-
-// SetFiveHourLimitUsd sets the "five_hour_limit_usd" field.
-func (u *GroupUpsertBulk) SetFiveHourLimitUsd(v float64) *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.SetFiveHourLimitUsd(v)
-	})
-}
-
-// AddFiveHourLimitUsd adds v to the "five_hour_limit_usd" field.
-func (u *GroupUpsertBulk) AddFiveHourLimitUsd(v float64) *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.AddFiveHourLimitUsd(v)
-	})
-}
-
-// UpdateFiveHourLimitUsd sets the "five_hour_limit_usd" field to the value that was provided on create.
-func (u *GroupUpsertBulk) UpdateFiveHourLimitUsd() *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.UpdateFiveHourLimitUsd()
-	})
-}
-
-// ClearFiveHourLimitUsd clears the value of the "five_hour_limit_usd" field.
-func (u *GroupUpsertBulk) ClearFiveHourLimitUsd() *GroupUpsertBulk {
-	return u.Update(func(s *GroupUpsert) {
-		s.ClearFiveHourLimitUsd()
 	})
 }
 

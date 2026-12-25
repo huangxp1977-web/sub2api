@@ -261,7 +261,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					_, validateErr = subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
 				}
 				if validateErr != nil {
-					if errors.Is(validateErr, service.ErrFiveHourLimitExceeded) || errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
+					if errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
 						errors.Is(validateErr, service.ErrWeeklyLimitExceeded) ||
 						errors.Is(validateErr, service.ErrMonthlyLimitExceeded) {
 						AbortWithError(c, http.StatusTooManyRequests, "USAGE_LIMIT_EXCEEDED", validateErr.Error())

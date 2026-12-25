@@ -104,8 +104,6 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetPortalKeyHidden(groupIn.PortalKeyHidden).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
-		SetFiveHourLimitEnabled(groupIn.FiveHourLimitEnabled).
-		SetNillableFiveHourLimitUsd(groupIn.FiveHourLimitUSD).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
 		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
 		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
@@ -299,8 +297,6 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetPortalKeyHidden(groupIn.PortalKeyHidden).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
-		SetFiveHourLimitEnabled(groupIn.FiveHourLimitEnabled).
-		SetNillableFiveHourLimitUsd(groupIn.FiveHourLimitUSD).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
 		SetNillableWeeklyLimitUsd(groupIn.WeeklyLimitUSD).
 		SetNillableMonthlyLimitUsd(groupIn.MonthlyLimitUSD).
@@ -354,12 +350,6 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 	} else {
 		builder = builder.ClearDailyLimitUsd()
 	}
-	if groupIn.FiveHourLimitUSD != nil {
-		builder = builder.SetFiveHourLimitUsd(*groupIn.FiveHourLimitUSD)
-	} else {
-		builder = builder.ClearFiveHourLimitUsd()
-	}
-	builder = builder.SetFiveHourLimitEnabled(groupIn.FiveHourLimitEnabled)
 	if groupIn.WeeklyLimitUSD != nil {
 		builder = builder.SetWeeklyLimitUsd(*groupIn.WeeklyLimitUSD)
 	} else {
