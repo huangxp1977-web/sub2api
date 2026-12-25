@@ -21,6 +21,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
@@ -772,6 +773,12 @@ func (s *GatewayService) TempUnscheduleRetryableError(ctx context.Context, accou
 	}
 }
 
+// HostingAdmissionSelector selects and freezes a hosting card for a new request.
+// *hosting.Runtime implements this interface.
+type HostingAdmissionSelector interface {
+	SelectRequestAdmission(ctx context.Context, userID int64, now time.Time) (hosting.RequestAdmission, hosting.Admission, error)
+}
+
 // GatewayService handles API gateway operations
 type GatewayService struct {
 	accountRepo           AccountRepository
@@ -811,6 +818,23 @@ type GatewayService struct {
 	tlsFPProfileService   *TLSFingerprintProfileService
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
+	hostingRuntime        HostingAdmissionSelector
+}
+
+// SetHostingRuntime attaches the hosting runtime used for hosting-group card admission.
+func (s *GatewayService) SetHostingRuntime(rt HostingAdmissionSelector) {
+	if s == nil {
+		return
+	}
+	s.hostingRuntime = rt
+}
+
+// SelectHostingRequestAdmission delegates new-request card selection to the configured hosting runtime.
+func (s *GatewayService) SelectHostingRequestAdmission(ctx context.Context, userID int64, now time.Time) (hosting.RequestAdmission, hosting.Admission, error) {
+	if s == nil || s.hostingRuntime == nil {
+		return hosting.RequestAdmission{}, hosting.Admission{}, ErrHostingUnavailable
+	}
+	return s.hostingRuntime.SelectRequestAdmission(ctx, userID, now)
 }
 
 // NewGatewayService creates a new GatewayService

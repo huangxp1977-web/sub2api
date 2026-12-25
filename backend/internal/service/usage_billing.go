@@ -9,6 +9,7 @@ import (
 	"math"
 	"strings"
 
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/shopspring/decimal"
 )
 
@@ -47,6 +48,12 @@ type UsageBillingCommand struct {
 	// 只用于选择账号配额累加语句，不参与幂等指纹；实际累加哪些维度以数据库中的账号配置为准。
 	AccountQuotaHasDailyLimit  bool
 	AccountQuotaHasWeeklyLimit bool
+
+	// Hosting fields are populated only when BillingType == BillingTypeHosting.
+	// UsageLog is inserted inside the same transaction as hosting.RecordSettledUsage.
+	HostingScope     hosting.RequestWindowScope
+	HostingAdmission hosting.RequestAdmission
+	UsageLog         *UsageLog
 }
 
 func (c *UsageBillingCommand) Normalize() {
@@ -137,6 +144,14 @@ func buildUsageBillingFingerprint(c *UsageBillingCommand) string {
 	if payloadHash := strings.TrimSpace(c.RequestPayloadHash); payloadHash != "" {
 		raw += "|" + payloadHash
 	}
+	if c.BillingType == BillingTypeHosting {
+		raw += fmt.Sprintf("|hosting:%d:%d:%d:%d",
+			c.HostingScope.UserID,
+			c.HostingScope.GroupID,
+			c.HostingAdmission.CardID(),
+			c.HostingAdmission.AdmittedAt().UnixNano(),
+		)
+	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
@@ -169,6 +184,7 @@ type AccountQuotaState struct {
 
 type UsageBillingApplyResult struct {
 	Applied              bool
+	UsageLogPersisted    bool
 	APIKeyQuotaExhausted bool
 	NewBalance           *float64           // post-deduction balance (nil = no balance deduction)
 	BalanceOverdrafted   bool               // true when the sufficient-balance guard missed and debt was still recorded

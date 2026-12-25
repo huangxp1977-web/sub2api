@@ -266,6 +266,69 @@ func inflightAPIKeyScope(apiKeyID int64) string {
 	return "apikey:" + strconv.FormatInt(apiKeyID, 10)
 }
 
+func inflightHostingCardScope(cardID int64) string {
+	return "hosting:card:" + strconv.FormatInt(cardID, 10)
+}
+
+// ReserveHostingCardInflight reserves card-level inflight quota via InflightScopeReservationCache.
+// It never advances hosting.card.is_current; when persisted or inflight usage exhausts either
+// the 5h or 7d window, it immediately releases its own reservation and returns ErrHostingQuotaExhausted.
+// When scopeCache is unconfigured, it falls back to checking persisted remaining5h > 0 && remaining7d > 0.
+func (s *BillingCacheService) ReserveHostingCardInflight(ctx context.Context, cardID int64, estimateUSD, remaining5h, remaining7d float64) (*InflightReservation, error) {
+	if cardID <= 0 || math.IsNaN(remaining5h) || math.IsInf(remaining5h, 0) || math.IsNaN(remaining7d) || math.IsInf(remaining7d, 0) {
+		return nil, ErrHostingUnavailable
+	}
+	if remaining5h <= 0 || remaining7d <= 0 {
+		return nil, ErrHostingQuotaExhausted
+	}
+	if s == nil {
+		return nil, nil
+	}
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		return nil, nil
+	}
+	sc, ok := s.cache.(InflightScopeReservationCache)
+	if !ok || sc == nil {
+		return nil, nil
+	}
+	if math.IsNaN(estimateUSD) || math.IsInf(estimateUSD, 0) || estimateUSD <= 0 {
+		return nil, nil
+	}
+	ttl := defaultInflightReservationTTL
+	if s.cfg != nil && s.cfg.Billing.InflightReservation.TTLSeconds > 0 {
+		ttl = time.Duration(s.cfg.Billing.InflightReservation.TTLSeconds) * time.Second
+	}
+	if s.cfg != nil && s.cfg.Billing.InflightReservation.MaxReservationUSD > 0 && estimateUSD > s.cfg.Billing.InflightReservation.MaxReservationUSD {
+		estimateUSD = s.cfg.Billing.InflightReservation.MaxReservationUSD
+	}
+
+	scope := inflightHostingCardScope(cardID)
+	reqID := uuid.NewString()
+	res := &InflightReservation{
+		requestID:  reqID,
+		amount:     estimateUSD,
+		ttl:        ttl,
+		scopeCache: sc,
+	}
+	res.refs.Store(1)
+
+	reserveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inflightReservationReserveTimeout)
+	priorInflight, err := sc.ReserveInflightScope(reserveCtx, scope, reqID, estimateUSD, ttl)
+	cancel()
+	if err != nil {
+		logger.LegacyPrintf("service.billing_cache", "Warning: hosting inflight reservation failed for %s (fail-open): %v", scope, err)
+		return nil, nil
+	}
+	res.scopes = append(res.scopes, scope)
+
+	if remaining5h-priorInflight <= 0 || remaining7d-priorInflight <= 0 ||
+		(priorInflight > 0 && (remaining5h-priorInflight < estimateUSD || remaining7d-priorInflight < estimateUSD)) {
+		res.Release()
+		return nil, ErrHostingQuotaExhausted
+	}
+	return res, nil
+}
+
 // reserveInflightScope 在 scope 维度为 amount 登记在途预留并挂到 res 上（res 为 nil 时新建句柄），
 // 返回句柄与登记前该 scope 下其他在途预留的合计。开关关闭 / 缓存不支持 / Redis 执行失败时不登记（fail-open），合计按 0。
 func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *InflightReservation, userID int64, scope string, amount float64) (*InflightReservation, float64) {

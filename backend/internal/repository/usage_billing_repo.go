@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -172,19 +173,35 @@ func (r *usageBillingRepository) applyBatchImageBalanceHold(
 }
 
 func (r *usageBillingRepository) applyUsageBillingEffects(ctx context.Context, tx *sql.Tx, cmd *service.UsageBillingCommand, result *service.UsageBillingApplyResult) error {
-	if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil {
-		if err := incrementUsageBillingSubscription(ctx, tx, *cmd.SubscriptionID, cmd.SubscriptionCost); err != nil {
+	if cmd.BillingType == service.BillingTypeHosting {
+		if cmd.UsageLog == nil {
+			return service.ErrHostingUnavailable
+		}
+		if _, err := insertUsageLogWithExecutor(ctx, tx, cmd.UsageLog); err != nil {
 			return err
 		}
-	}
+		if cmd.UsageLog.ID <= 0 {
+			return service.ErrHostingUnavailable
+		}
+		if _, err := hosting.RecordSettledUsage(ctx, tx, cmd.HostingScope, cmd.UsageLog.ID, cmd.HostingAdmission); err != nil {
+			return err
+		}
+		result.UsageLogPersisted = true
+	} else {
+		if cmd.SubscriptionCost > 0 && cmd.SubscriptionID != nil {
+			if err := incrementUsageBillingSubscription(ctx, tx, *cmd.SubscriptionID, cmd.SubscriptionCost); err != nil {
+				return err
+			}
+		}
 
-	if cmd.BalanceCost > 0 {
-		newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
-		if err != nil {
-			return err
+		if cmd.BalanceCost > 0 {
+			newBalance, sufficient, err := deductUsageBillingBalance(ctx, tx, cmd.UserID, cmd.BalanceCost)
+			if err != nil {
+				return err
+			}
+			result.NewBalance = &newBalance
+			result.BalanceOverdrafted = !sufficient
 		}
-		result.NewBalance = &newBalance
-		result.BalanceOverdrafted = !sufficient
 	}
 
 	// Key 已不存在时跳过其自身的额度/限速计数，其余结算项不受影响。

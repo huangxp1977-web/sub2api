@@ -8,6 +8,81 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/hosting"
 )
 
+// HostingRequestContext carries the frozen pure-hosting admission and scope
+// across account selection, retries, primary/backup failover, and async settlement.
+// Its zero value means the request is not a pure-hosting admitted request.
+type HostingRequestContext struct {
+	Scope     hosting.RequestWindowScope
+	Admission hosting.RequestAdmission
+	Decision  hosting.Admission
+	KeyID     int64
+}
+
+func (c HostingRequestContext) Valid() bool {
+	return c.Scope.UserID > 0 && c.Scope.GroupID > 0 && c.Scope.SubscriptionID == nil &&
+		c.Admission.Valid() && c.Admission.UserID() == c.Scope.UserID
+}
+
+func (c HostingRequestContext) Matches(userID, groupID, keyID int64) bool {
+	return c.Valid() && c.Scope.UserID == userID && c.Scope.GroupID == groupID &&
+		(c.KeyID == 0 || c.KeyID == keyID)
+}
+
+type hostingRequestContextKey struct{}
+
+// WithHostingRequestContext attaches a frozen HostingRequestContext to ctx.
+// It never overwrites an existing valid context with a different card admission.
+func WithHostingRequestContext(ctx context.Context, hc HostingRequestContext) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !hc.Valid() {
+		return ctx
+	}
+	if existing, ok := HostingRequestContextFromContext(ctx); ok && existing.Admission != hc.Admission {
+		return ctx
+	}
+	return context.WithValue(ctx, hostingRequestContextKey{}, hc)
+}
+
+// HostingRequestContextFromContext retrieves a frozen HostingRequestContext from ctx.
+func HostingRequestContextFromContext(ctx context.Context) (HostingRequestContext, bool) {
+	if ctx == nil {
+		return HostingRequestContext{}, false
+	}
+	hc, ok := ctx.Value(hostingRequestContextKey{}).(HostingRequestContext)
+	if !ok || !hc.Valid() {
+		return HostingRequestContext{}, false
+	}
+	return hc, true
+}
+
+// BindHostingRequestContext copies only the frozen HostingRequestContext (and any
+// legacy HostingUsageObservation) into the worker context without retaining parent cancellation.
+func BindHostingRequestContext(parent context.Context, task UsageRecordTask) UsageRecordTask {
+	if task == nil {
+		return nil
+	}
+	hc, hasHC := HostingRequestContextFromContext(parent)
+	var o HostingUsageObservation
+	hasObs := false
+	if parent != nil {
+		o, hasObs = parent.Value(hostingUsageObservationKey{}).(HostingUsageObservation)
+	}
+	if !hasHC && !hasObs {
+		return task
+	}
+	return func(ctx context.Context) {
+		if hasHC {
+			ctx = WithHostingRequestContext(ctx, hc)
+		}
+		if hasObs {
+			ctx = o.WithContext(ctx)
+		}
+		task(ctx)
+	}
+}
+
 // This optional read is independent of the original admission and billing repo contract.
 type hostingRecordCardReader interface {
 	ReadHostingRecordCard(context.Context, hosting.RequestWindowScope, int64, int64) (hosting.RequestAdmission, hosting.RecordIdentityStatus, error)
@@ -96,12 +171,8 @@ func (o HostingUsageObservation) WithContext(ctx context.Context) context.Contex
 	return context.WithValue(ctx, hostingUsageObservationKey{}, o)
 }
 
-// BindHostingUsageObservation copies only the observation into this task,
-// without retaining the request parent or changing shared worker context rules.
+// BindHostingUsageObservation copies the legacy observation and any frozen
+// HostingRequestContext into this task without retaining the request parent.
 func BindHostingUsageObservation(parent context.Context, task UsageRecordTask) UsageRecordTask {
-	o, ok := parent.Value(hostingUsageObservationKey{}).(HostingUsageObservation)
-	if !ok {
-		return task
-	}
-	return func(ctx context.Context) { task(o.WithContext(ctx)) }
+	return BindHostingRequestContext(parent, task)
 }
