@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
-	"github.com/Wei-Shaw/sub2api/internal/fulfillment"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
@@ -54,17 +53,6 @@ func (s *GatewayService) NewReasoningSupply(keys *APIKeyService, subscriptions *
 	if s == nil || ingressKey == nil || (s.cfg != nil && s.cfg.RunMode == config.RunModeSimple) ||
 		(billing != nil && billing.cfg != nil && billing.cfg.RunMode == config.RunModeSimple) {
 		return nil, nil
-	}
-	if original != nil {
-		scopes, err := fulfillment.ScopesForUser(ingressKey.UserID)
-		if err != nil {
-			return nil, nil
-		}
-		for _, scope := range scopes {
-			if scope.SubscriptionID == original.ID {
-				return nil, nil
-			}
-		}
 	}
 	return s.newAutomaticClaudeSupply(keys, subscriptions, billing, ingressKey, clientIP, original, reasoningBody, ClaudeSupplyIdentityPurpose, requestedModel, true)
 }
@@ -121,17 +109,6 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 		}
 		if ctx.Err() != nil {
 			return ErrClaudeSupplyCustomerDenied
-		}
-		if original != nil {
-			scopes, scopeErr := fulfillment.ScopesForUser(req.UserID)
-			if scopeErr != nil {
-				return ErrClaudeSupplyCustomerDenied
-			}
-			for _, scope := range scopes {
-				if scope.SubscriptionID == original.ID {
-					return ErrClaudeSupplyCustomerDenied
-				}
-			}
 		}
 		var current *UserSubscription
 		if key.Group.IsSubscriptionType() {
