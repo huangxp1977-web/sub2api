@@ -86,9 +86,13 @@ func TestReserveHostingCardInflight_RejectsWhenInflightExhausts5hOr7dWithoutMuta
 	require.Equal(t, 1, cache.count(scope))
 	require.InDelta(t, 6.0, cache.total(scope), 1e-9)
 
-	// Request 2 reserves 5 (6+5 > 10) -> must release request 2 and return ErrHostingQuotaExhausted.
+	// Request 2 reserves 5 (6+5 > 10) -> must release request 2 and return ErrHostingQuotaExhausted (5h only).
 	res2, err := svc.ReserveHostingCardInflight(ctx, cardID, 5, 10, 100)
 	require.ErrorIs(t, err, ErrHostingQuotaExhausted)
+	var qErr *HostingQuotaExhaustedError
+	require.ErrorAs(t, err, &qErr)
+	require.True(t, qErr.Exhausted5h)
+	require.False(t, qErr.Exhausted7d)
 	require.Nil(t, res2)
 	require.Equal(t, 1, cache.count(scope), "rejected reservation must be released immediately")
 	require.InDelta(t, 6.0, cache.total(scope), 1e-9, "request 1 reservation must remain intact")
@@ -105,15 +109,33 @@ func TestReserveHostingCardInflight_RejectsWhenInflightExhausts5hOr7dWithoutMuta
 	res3.HandlerDone()
 	require.Equal(t, 0, cache.count(scope))
 
-	// 7d exhaustion also rejects and releases.
+	// 7d-only exhaustion also rejects, reports Exhausted7d only, and releases.
 	res4, err := svc.ReserveHostingCardInflight(ctx, cardID, 6, 100, 10)
 	require.NoError(t, err)
 	require.NotNil(t, res4)
 	res5, err := svc.ReserveHostingCardInflight(ctx, cardID, 5, 100, 10)
 	require.ErrorIs(t, err, ErrHostingQuotaExhausted)
+	qErr = nil
+	require.ErrorAs(t, err, &qErr)
+	require.False(t, qErr.Exhausted5h)
+	require.True(t, qErr.Exhausted7d)
 	require.Nil(t, res5)
 	require.Equal(t, 1, cache.count(scope))
 	res4.HandlerDone()
+	require.Equal(t, 0, cache.count(scope))
+
+	// Both windows exhausted reports both flags.
+	res6, err := svc.ReserveHostingCardInflight(ctx, cardID, 6, 10, 10)
+	require.NoError(t, err)
+	res7, err := svc.ReserveHostingCardInflight(ctx, cardID, 5, 10, 10)
+	require.ErrorIs(t, err, ErrHostingQuotaExhausted)
+	qErr = nil
+	require.ErrorAs(t, err, &qErr)
+	require.True(t, qErr.Exhausted5h)
+	require.True(t, qErr.Exhausted7d)
+	require.Nil(t, res7)
+	require.Equal(t, 1, cache.count(scope))
+	res6.HandlerDone()
 	require.Equal(t, 0, cache.count(scope))
 }
 

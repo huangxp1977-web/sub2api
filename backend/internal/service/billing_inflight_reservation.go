@@ -270,16 +270,29 @@ func inflightHostingCardScope(cardID int64) string {
 	return "hosting:card:" + strconv.FormatInt(cardID, 10)
 }
 
+// HostingQuotaExhaustedError identifies which card window(s) were exhausted
+// (persisted or inflight) while matching ErrHostingQuotaExhausted via errors.Is.
+type HostingQuotaExhaustedError struct {
+	Exhausted5h bool
+	Exhausted7d bool
+}
+
+func (e *HostingQuotaExhaustedError) Error() string { return ErrHostingQuotaExhausted.Error() }
+func (e *HostingQuotaExhaustedError) Unwrap() error { return ErrHostingQuotaExhausted }
+
 // ReserveHostingCardInflight reserves card-level inflight quota via InflightScopeReservationCache.
 // It never advances hosting.card.is_current; when persisted or inflight usage exhausts either
-// the 5h or 7d window, it immediately releases its own reservation and returns ErrHostingQuotaExhausted.
+// the 5h or 7d window, it immediately releases its own reservation and returns
+// *HostingQuotaExhaustedError (wrapping ErrHostingQuotaExhausted).
 // When scopeCache is unconfigured, it falls back to checking persisted remaining5h > 0 && remaining7d > 0.
 func (s *BillingCacheService) ReserveHostingCardInflight(ctx context.Context, cardID int64, estimateUSD, remaining5h, remaining7d float64) (*InflightReservation, error) {
 	if cardID <= 0 || math.IsNaN(remaining5h) || math.IsInf(remaining5h, 0) || math.IsNaN(remaining7d) || math.IsInf(remaining7d, 0) {
 		return nil, ErrHostingUnavailable
 	}
-	if remaining5h <= 0 || remaining7d <= 0 {
-		return nil, ErrHostingQuotaExhausted
+	ex5 := remaining5h <= 0
+	ex7 := remaining7d <= 0
+	if ex5 || ex7 {
+		return nil, &HostingQuotaExhaustedError{Exhausted5h: ex5, Exhausted7d: ex7}
 	}
 	if s == nil {
 		return nil, nil
@@ -321,10 +334,11 @@ func (s *BillingCacheService) ReserveHostingCardInflight(ctx context.Context, ca
 	}
 	res.scopes = append(res.scopes, scope)
 
-	if remaining5h-priorInflight <= 0 || remaining7d-priorInflight <= 0 ||
-		(priorInflight > 0 && (remaining5h-priorInflight < estimateUSD || remaining7d-priorInflight < estimateUSD)) {
+	ex5 = remaining5h-priorInflight <= 0 || (priorInflight > 0 && remaining5h-priorInflight < estimateUSD)
+	ex7 = remaining7d-priorInflight <= 0 || (priorInflight > 0 && remaining7d-priorInflight < estimateUSD)
+	if ex5 || ex7 {
 		res.Release()
-		return nil, ErrHostingQuotaExhausted
+		return nil, &HostingQuotaExhaustedError{Exhausted5h: ex5, Exhausted7d: ex7}
 	}
 	return res, nil
 }

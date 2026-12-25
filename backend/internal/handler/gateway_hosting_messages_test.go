@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -482,4 +483,135 @@ func TestGatewayHandler_HostingMessages_MissingExpiredPendingNoLeak(t *testing.T
 			}
 		})
 	}
+}
+
+func TestGatewayHandler_HostingMessages_RetryAfterMatchesExhaustedWindow(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		userID int64 = 700
+		cardID int64 = 55
+	)
+
+	t.Run("settled 5h-only uses 5h EndsAt", func(t *testing.T) {
+		now := time.Now().UTC()
+		end5h := now.Add(2 * time.Hour)
+		end7d := now.Add(100 * time.Hour)
+		decision := hosting.Admission{
+			CardID:   cardID,
+			Blocked:  []hosting.BlockReason{hosting.BlockFiveExhausted},
+			FiveHour: &hosting.WindowState{Kind: hosting.Window5h, EndsAt: end5h, RemainingUSD: 0},
+			SevenDay: &hosting.WindowState{Kind: hosting.Window7d, EndsAt: end7d, RemainingUSD: 50},
+		}
+		_, _, _, retryAfter := hostingAdmissionErrorDetails(decision, nil, now)
+		require.Equal(t, int(2*time.Hour/time.Second), retryAfter)
+	})
+
+	t.Run("settled 7d-only uses 7d EndsAt", func(t *testing.T) {
+		now := time.Now().UTC()
+		end5h := now.Add(2 * time.Hour)
+		end7d := now.Add(100 * time.Hour)
+		decision := hosting.Admission{
+			CardID:   cardID,
+			Blocked:  []hosting.BlockReason{hosting.BlockSevenExhausted},
+			FiveHour: &hosting.WindowState{Kind: hosting.Window5h, EndsAt: end5h, RemainingUSD: 8},
+			SevenDay: &hosting.WindowState{Kind: hosting.Window7d, EndsAt: end7d, RemainingUSD: 0},
+		}
+		status, errType, _, retryAfter := hostingAdmissionErrorDetails(decision, nil, now)
+		require.Equal(t, http.StatusTooManyRequests, status)
+		require.Equal(t, "rate_limit_error", errType)
+		require.Equal(t, int(100*time.Hour/time.Second), retryAfter)
+
+		// Also verify end-to-end handler header via mockSelectRequestAdmissionDB (7d exhausted, 5h open).
+		db := mockSelectRequestAdmissionDB(t, userID, cardID, 0, 10, 100, 100)
+		selector := &countingHostingSelector{inner: *hosting.NewRuntime(db)}
+		h, apiKey := newHostingMessagesTestEnv(t, nil, selector, newHostingScopeCacheStub(), &capturingUsageBillingRepo{}, nil)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+		h.Messages(c)
+
+		require.Equal(t, http.StatusTooManyRequests, rec.Code)
+		hdr, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+		require.NoError(t, err)
+		require.Greater(t, hdr, int(160*time.Hour/time.Second), "7d-only exhaustion must return 7d Retry-After, not 5h")
+	})
+
+	t.Run("settled both exhausted uses latest EndsAt", func(t *testing.T) {
+		now := time.Now().UTC()
+		end5h := now.Add(2 * time.Hour)
+		end7d := now.Add(100 * time.Hour)
+		decision := hosting.Admission{
+			CardID:   cardID,
+			Blocked:  []hosting.BlockReason{hosting.BlockFiveExhausted, hosting.BlockSevenExhausted},
+			FiveHour: &hosting.WindowState{Kind: hosting.Window5h, EndsAt: end5h, RemainingUSD: 0},
+			SevenDay: &hosting.WindowState{Kind: hosting.Window7d, EndsAt: end7d, RemainingUSD: 0},
+		}
+		_, _, _, retryAfter := hostingAdmissionErrorDetails(decision, nil, now)
+		require.Equal(t, int(100*time.Hour/time.Second), retryAfter)
+	})
+
+	t.Run("inflight 7d-only exhausted uses 7d EndsAt", func(t *testing.T) {
+		db := mockSelectRequestAdmissionDB(t, userID, cardID, 0, 10, 99.9999, 100)
+		selector := &countingHostingSelector{inner: *hosting.NewRuntime(db)}
+		scopeCache := newHostingScopeCacheStub()
+		_, err := scopeCache.ReserveInflightScope(context.Background(), "hosting:card:55", "existing", 0.001, time.Minute)
+		require.NoError(t, err)
+
+		h, apiKey := newHostingMessagesTestEnv(t, nil, selector, scopeCache, &capturingUsageBillingRepo{}, nil)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+		h.Messages(c)
+
+		require.Equal(t, http.StatusTooManyRequests, rec.Code)
+		hdr, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+		require.NoError(t, err)
+		require.Greater(t, hdr, int(160*time.Hour/time.Second), "inflight 7d-only exhaustion must return 7d Retry-After, not 5h")
+		require.Equal(t, 1, scopeCache.count("hosting:card:55"))
+	})
+
+	t.Run("inflight both exhausted uses latest EndsAt", func(t *testing.T) {
+		db := mockSelectRequestAdmissionDB(t, userID, cardID, 9.9999, 10, 99.9999, 100)
+		selector := &countingHostingSelector{inner: *hosting.NewRuntime(db)}
+		scopeCache := newHostingScopeCacheStub()
+		_, err := scopeCache.ReserveInflightScope(context.Background(), "hosting:card:55", "existing", 0.001, time.Minute)
+		require.NoError(t, err)
+
+		h, apiKey := newHostingMessagesTestEnv(t, nil, selector, scopeCache, &capturingUsageBillingRepo{}, nil)
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(`{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+		c.Request.Header.Set("Content-Type", "application/json")
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+		c.Set(string(middleware2.ContextKeyUser), middleware2.AuthSubject{UserID: userID, Concurrency: 10})
+
+		h.Messages(c)
+
+		require.Equal(t, http.StatusTooManyRequests, rec.Code)
+		hdr, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+		require.NoError(t, err)
+		require.Greater(t, hdr, int(160*time.Hour/time.Second), "inflight both-exhausted must return latest (7d) Retry-After")
+		require.Equal(t, 1, scopeCache.count("hosting:card:55"))
+	})
+}
+
+func TestGatewayHandler_HostingMessages_BlocksPromptTooLongFallbackFromHostingSource(t *testing.T) {
+	fallbackID := int64(999)
+	hostingKey := &service.APIKey{Group: &service.Group{ID: 500, SubscriptionType: service.SubscriptionTypeHosting, FallbackGroupIDOnInvalidRequest: &fallbackID}}
+	standardKey := &service.APIKey{Group: &service.Group{ID: 501, SubscriptionType: service.SubscriptionTypeStandard, FallbackGroupIDOnInvalidRequest: &fallbackID}}
+
+	require.False(t, allowPromptTooLongFallback(hostingKey, hostingKey, false, &fallbackID))
+	require.False(t, allowPromptTooLongFallback(hostingKey, standardKey, false, &fallbackID))
+	require.False(t, allowPromptTooLongFallback(standardKey, hostingKey, false, &fallbackID))
+	require.False(t, allowPromptTooLongFallback(standardKey, standardKey, true, &fallbackID))
+	require.False(t, allowPromptTooLongFallback(standardKey, standardKey, false, nil))
+	require.True(t, allowPromptTooLongFallback(standardKey, standardKey, false, &fallbackID))
 }

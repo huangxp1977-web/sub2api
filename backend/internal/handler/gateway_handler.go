@@ -365,7 +365,12 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 		cardRes, err := h.billingCacheService.ReserveHostingCardInflight(c.Request.Context(), frozen.CardID(), estimate, decision.FiveHour.RemainingUSD, decision.SevenDay.RemainingUSD)
 		if err != nil {
 			if errors.Is(err, service.ErrHostingQuotaExhausted) {
-				if retryAfter := hostingRetryAfterSeconds(decision, now); retryAfter > 0 {
+				ex5, ex7 := true, true
+				var qErr *service.HostingQuotaExhaustedError
+				if errors.As(err, &qErr) && (qErr.Exhausted5h || qErr.Exhausted7d) {
+					ex5, ex7 = qErr.Exhausted5h, qErr.Exhausted7d
+				}
+				if retryAfter := hostingRetryAfterSeconds(decision, now, ex5, ex7); retryAfter > 0 {
 					c.Header("Retry-After", strconv.Itoa(retryAfter))
 				}
 				h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", streamStarted)
@@ -1371,7 +1376,7 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 						zap.Any("fallback_group_id", fallbackGroupID),
 						zap.Bool("fallback_used", fallbackUsed),
 					)
-					if !fallbackUsed && fallbackGroupID != nil && *fallbackGroupID > 0 {
+					if allowPromptTooLongFallback(apiKey, currentAPIKey, fallbackUsed, fallbackGroupID) {
 						fallbackGroup, err := h.gatewayService.ResolveGroupByID(c.Request.Context(), *fallbackGroupID)
 						if err != nil {
 							reqLog.Warn("gateway.resolve_fallback_group_failed", zap.Int64("fallback_group_id", *fallbackGroupID), zap.Error(err))
@@ -2937,20 +2942,37 @@ func hasHostingBlockReason(decision hosting.Admission, target hosting.BlockReaso
 	return false
 }
 
-func hostingRetryAfterSeconds(decision hosting.Admission, now time.Time) int {
-	var soonest time.Time
-	for _, w := range []*hosting.WindowState{decision.FiveHour, decision.SevenDay} {
+func allowPromptTooLongFallback(apiKey, currentAPIKey *service.APIKey, fallbackUsed bool, fallbackGroupID *int64) bool {
+	if fallbackUsed || fallbackGroupID == nil || *fallbackGroupID <= 0 {
+		return false
+	}
+	if (apiKey != nil && apiKey.Group != nil && apiKey.Group.IsHostingType()) ||
+		(currentAPIKey != nil && currentAPIKey.Group != nil && currentAPIKey.Group.IsHostingType()) {
+		return false
+	}
+	return true
+}
+
+func hostingRetryAfterSeconds(decision hosting.Admission, now time.Time, exhausted5h, exhausted7d bool) int {
+	var latest time.Time
+	consider := func(w *hosting.WindowState) {
 		if w == nil || !w.EndsAt.After(now) {
-			continue
+			return
 		}
-		if soonest.IsZero() || w.EndsAt.Before(soonest) {
-			soonest = w.EndsAt
+		if latest.IsZero() || w.EndsAt.After(latest) {
+			latest = w.EndsAt
 		}
 	}
-	if soonest.IsZero() {
+	if exhausted5h {
+		consider(decision.FiveHour)
+	}
+	if exhausted7d {
+		consider(decision.SevenDay)
+	}
+	if latest.IsZero() {
 		return 0
 	}
-	secs := int(math.Ceil(soonest.Sub(now).Seconds()))
+	secs := int(math.Ceil(latest.Sub(now).Seconds()))
 	if secs < 1 {
 		return 1
 	}
@@ -2961,8 +2983,10 @@ func hostingAdmissionErrorDetails(decision hosting.Admission, err error, now tim
 	if err != nil {
 		return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
 	}
-	if hasHostingBlockReason(decision, hosting.BlockFiveExhausted) || hasHostingBlockReason(decision, hosting.BlockSevenExhausted) {
-		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", hostingRetryAfterSeconds(decision, now)
+	ex5 := hasHostingBlockReason(decision, hosting.BlockFiveExhausted)
+	ex7 := hasHostingBlockReason(decision, hosting.BlockSevenExhausted)
+	if ex5 || ex7 {
+		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", hostingRetryAfterSeconds(decision, now, ex5, ex7)
 	}
 	if len(decision.PendingReasons) > 0 {
 		return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
