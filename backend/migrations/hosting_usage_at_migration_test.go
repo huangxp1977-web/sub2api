@@ -15,6 +15,7 @@ func TestHostingUsageAtMigration(t *testing.T) {
 	require.Contains(t, sql, "DO $$")
 	require.Contains(t, sql, "IF to_regclass('hosting.usage_attribution') IS NOT NULL THEN")
 	require.Contains(t, sql, "ALTER TABLE hosting.usage_attribution ADD COLUMN IF NOT EXISTS usage_at TIMESTAMPTZ")
+	require.Contains(t, sql, "CREATE INDEX IF NOT EXISTS usage_attribution_assigned_card_usage_at_idx ON hosting.usage_attribution (card_id, usage_at) WHERE status = 'assigned' AND usage_at IS NOT NULL;")
 	require.Contains(t, sql, "UPDATE hosting.usage_attribution a SET usage_at = u.created_at FROM public.usage_logs u")
 	require.Contains(t, sql, "a.status = 'assigned'")
 	require.Contains(t, sql, "a.usage_at IS NULL")

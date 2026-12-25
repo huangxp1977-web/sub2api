@@ -90,13 +90,26 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 	rt := NewRuntime(tx)
 	stored, err := readSettledUsageAttribution(ctx, tx, usageLogID)
 	if errors.Is(err, sql.ErrNoRows) {
+		effectiveUsageAt := frozen.AdmittedAt()
+		if reason == "" && hasToken && scope.SubscriptionID == nil {
+			var alignReason string
+			effectiveUsageAt, alignReason, err = resolveDemandDrivenUsageAt(ctx, rt, card, effectiveUsageAt)
+			if err != nil {
+				return SettledUsageResult{}, fmt.Errorf("hosting: resolve demand-driven window alignment: %w", err)
+			}
+			if alignReason != "" {
+				// Fail closed rather than committing an orphaned assigned row
+				// outside every window.
+				reason = alignReason
+			}
+		}
 		if reason != "" {
 			err = rt.PendingAttribution(ctx, usageLogID, reason, evidence)
 		} else {
 			var assignedAt time.Time
 			if err = tx.QueryRowContext(ctx, `SELECT transaction_timestamp()`).Scan(&assignedAt); err == nil {
 				if scope.SubscriptionID == nil {
-					err = rt.assignAttributionWithUsageAt(ctx, usageLogID, card, frozen.AdmittedAt(), evidence, assignedAt)
+					err = rt.assignAttributionWithUsageAt(ctx, usageLogID, card, effectiveUsageAt, evidence, assignedAt)
 				} else {
 					err = rt.AssignAttribution(ctx, usageLogID, card, nativeAt, evidence, assignedAt)
 				}
@@ -169,6 +182,83 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 		}
 	}
 	return stored, nil
+}
+
+func firstOverlappingWindow(ctx context.Context, rt *Runtime, cardID int64, kind WindowKind, start, end time.Time) (*CardWindow, error) {
+	var w CardWindow
+	var cap sql.NullFloat64
+	err := queryRow(ctx, rt.qu, `SELECT `+windowColumns+` FROM hosting.card_window
+		WHERE card_id=$1 AND window_kind=$2 AND starts_at<$3 AND ends_at>$4
+		ORDER BY starts_at ASC LIMIT 1`,
+		[]any{&w.WindowID, &w.CardID, &w.WindowKind, &w.StartsAt, &w.EndsAt, &cap, &w.CoverageStatus, &w.EvidenceRef},
+		cardID, string(kind), end, start)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if cap.Valid {
+		c := cap.Float64
+		w.CapacityUSD = &c
+	}
+	return &w, nil
+}
+
+// resolveDemandDrivenUsageAt runs under the card row lock before writing an
+// assigned attribution. When concurrent idle-card requests settle out of order
+// (A admitted before B, B creates [B.admitted_at, +5h/+168h) first), it aligns
+// A forward to the verified window's starts_at if that timestamp remains inside
+// the card term and satisfies both window kinds. Unresolvable overlaps return a
+// pending reason so the caller writes pending instead of an orphaned assignment.
+func resolveDemandDrivenUsageAt(ctx context.Context, rt *Runtime, card Card, initialAt time.Time) (time.Time, string, error) {
+	effectiveAt := initialAt
+	const maxAlignments = 2
+	alignedCount := 0
+	for {
+		restarted := false
+		for _, kind := range []WindowKind{Window5h, Window7d} {
+			existing, err := rt.WindowAtTime(ctx, card.CardID, kind, effectiveAt)
+			if err == nil {
+				if existing.CoverageStatus != CoverageVerified || existing.CapacityUSD == nil || *existing.CapacityUSD <= 0 ||
+					!finiteWindowAmount(*existing.CapacityUSD) || existing.StartsAt.Before(card.EffectiveAt) ||
+					strings.TrimSpace(existing.EvidenceRef) == "" {
+					return effectiveAt, "window_changed", nil
+				}
+				continue
+			}
+			if !errors.Is(err, ErrNoWindow) {
+				return effectiveAt, "", err
+			}
+			period, err := Period(kind)
+			if err != nil {
+				return effectiveAt, "", err
+			}
+			end := effectiveAt.Add(period)
+			overlap, err := firstOverlappingWindow(ctx, rt, card.CardID, kind, effectiveAt, end)
+			if err != nil {
+				return effectiveAt, "", err
+			}
+			if overlap == nil {
+				continue
+			}
+			aligned := overlap.StartsAt.Truncate(time.Microsecond)
+			if alignedCount >= maxAlignments ||
+				overlap.CoverageStatus != CoverageVerified || overlap.CapacityUSD == nil || *overlap.CapacityUSD <= 0 ||
+				!finiteWindowAmount(*overlap.CapacityUSD) || strings.TrimSpace(overlap.EvidenceRef) == "" ||
+				!aligned.After(effectiveAt) || !aligned.Before(end) ||
+				ValidateCardInterval(card, aligned) != nil {
+				return effectiveAt, "window_overlap", nil
+			}
+			effectiveAt = aligned
+			alignedCount++
+			restarted = true
+			break
+		}
+		if !restarted {
+			return effectiveAt, "", nil
+		}
+	}
 }
 
 func recordDemandDrivenWindow(ctx context.Context, rt *Runtime, card Card, kind WindowKind, at time.Time, evidence string) (SettledUsageWindow, error) {

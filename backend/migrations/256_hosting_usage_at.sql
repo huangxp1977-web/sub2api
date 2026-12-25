@@ -8,6 +8,10 @@ BEGIN
         ALTER TABLE hosting.usage_attribution
             ADD COLUMN IF NOT EXISTS usage_at TIMESTAMPTZ;
 
+        CREATE INDEX IF NOT EXISTS usage_attribution_assigned_card_usage_at_idx
+            ON hosting.usage_attribution (card_id, usage_at)
+            WHERE status = 'assigned' AND usage_at IS NOT NULL;
+
         UPDATE hosting.usage_attribution a
         SET usage_at = u.created_at
         FROM public.usage_logs u

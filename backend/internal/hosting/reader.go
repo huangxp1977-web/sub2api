@@ -103,7 +103,7 @@ func (r *Runtime) virtualWindowState(ctx context.Context, card Card, kind Window
 		!finiteWindowAmount(*last.CapacityUSD)) {
 		return nil, "window_missing", nil
 	}
-	hasGap, err := r.hasVirtualWindowGap(ctx, card, last)
+	hasGap, err := r.hasVirtualWindowGap(ctx, card, kind, last)
 	if err != nil {
 		return nil, "", err
 	}
@@ -132,22 +132,14 @@ func (r *Runtime) virtualWindowState(ctx context.Context, card Card, kind Window
 }
 
 // hasVirtualWindowGap checks whether any hosting-scoped unassigned/pending row
-// exists in the card term, or any already-assigned row on this card falls
-// outside the closed predecessor window and therefore lacks a covering window.
-func (r *Runtime) hasVirtualWindowGap(ctx context.Context, card Card, last *CardWindow) (bool, error) {
+// exists in the card term, or any already-assigned row on this card within the
+// card term is not covered by any verified hosting.card_window of kind.
+func (r *Runtime) hasVirtualWindowGap(ctx context.Context, card Card, kind WindowKind, last *CardWindow) (bool, error) {
 	if card.ExpiresAt == nil {
 		return true, nil
 	}
-	if last == nil {
-		var exists bool
-		err := queryRow(ctx, r.qu, `SELECT EXISTS (
-			SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
-			WHERE NOT w.assigned OR w.card_id=$1::bigint
-		)`, []any{&exists}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt)
-		return exists, err
-	}
 	var unassigned bool
-	if err := queryRow(ctx, r.qu, `SELECT EXISTS (
+	if err := queryRow(ctx, r.qu, `SELECT $1::bigint IS NOT NULL AND EXISTS (
 		SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
 		WHERE NOT w.assigned
 	)`, []any{&unassigned}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt); err != nil || unassigned {
@@ -155,9 +147,21 @@ func (r *Runtime) hasVirtualWindowGap(ctx context.Context, card Card, last *Card
 	}
 	var uncoveredAssigned bool
 	err := queryRow(ctx, r.qu, `SELECT EXISTS (
-		SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
-		WHERE w.card_id=$1::bigint
-	)`, []any{&uncoveredAssigned}, card.CardID, card.UserID, last.EndsAt, *card.ExpiresAt)
+		SELECT 1
+		FROM public.usage_logs u
+		JOIN hosting.usage_attribution a ON a.usage_log_id=u.id AND a.status='assigned'
+		JOIN hosting.card c ON c.card_id=a.card_id AND c.user_id=u.user_id`+recordEvidenceJoin("a.evidence_ref")+`
+		CROSS JOIN LATERAL (SELECT `+assignedUsageTime("a.evidence_ref", "a.usage_at")+` AS usage_at) t
+		WHERE a.card_id=$1::bigint AND u.user_id=$2::bigint
+			AND t.usage_at IS NOT NULL
+			AND t.usage_at>=$3::timestamptz AND t.usage_at<$4::timestamptz
+			AND NOT EXISTS (
+				SELECT 1 FROM hosting.card_window cw
+				WHERE cw.card_id=$1::bigint AND cw.window_kind=$5
+					AND cw.coverage_status='verified'
+					AND cw.starts_at<=t.usage_at AND cw.ends_at>t.usage_at
+			)
+	)`, []any{&uncoveredAssigned}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt, string(kind))
 	return uncoveredAssigned, err
 }
 

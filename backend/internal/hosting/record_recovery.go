@@ -305,11 +305,19 @@ func recoverSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowSco
 	// guard rejects a late settlement, rollback preserves the checkpoint; do
 	// not bypass the guard, change the source timestamp, or open a window.
 	var changedID int64
-	err = tx.QueryRowContext(ctx, `UPDATE hosting.usage_attribution
-		SET status='assigned', card_id=$4, pending_reason=NULL, assigned_at=transaction_timestamp()
-		WHERE usage_log_id=$1 AND status='pending' AND pending_reason=$2 AND evidence_ref=$3
-		  AND card_id IS NULL AND assigned_at IS NULL RETURNING usage_log_id`,
-		id, recordIntentReason, evidence.String, card.CardID).Scan(&changedID)
+	if scope.SubscriptionID == nil || canSettleAcrossExpiry(card, nativeAt, frozen) {
+		err = tx.QueryRowContext(ctx, `UPDATE hosting.usage_attribution
+			SET status='assigned', card_id=$4, pending_reason=NULL, assigned_at=transaction_timestamp(), usage_at=$5
+			WHERE usage_log_id=$1 AND status='pending' AND pending_reason=$2 AND evidence_ref=$3
+			  AND card_id IS NULL AND assigned_at IS NULL RETURNING usage_log_id`,
+			id, recordIntentReason, evidence.String, card.CardID, frozen.AdmittedAt()).Scan(&changedID)
+	} else {
+		err = tx.QueryRowContext(ctx, `UPDATE hosting.usage_attribution
+			SET status='assigned', card_id=$4, pending_reason=NULL, assigned_at=transaction_timestamp()
+			WHERE usage_log_id=$1 AND status='pending' AND pending_reason=$2 AND evidence_ref=$3
+			  AND card_id IS NULL AND assigned_at IS NULL RETURNING usage_log_id`,
+			id, recordIntentReason, evidence.String, card.CardID).Scan(&changedID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return SettledUsageResult{}, conflict
 	}

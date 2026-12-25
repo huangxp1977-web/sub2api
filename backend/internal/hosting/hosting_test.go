@@ -76,8 +76,8 @@ func seedCard(t *testing.T, db *sql.DB, ctx context.Context, effective time.Time
 func seedUsage(t *testing.T, db *sql.DB, ctx context.Context, uid int64, at time.Time, actual float64) int64 {
 	t.Helper()
 	var id int64
-	if err := db.QueryRowContext(ctx, `INSERT INTO public.usage_logs (user_id, api_key_id, account_id, request_id, total_cost, actual_cost, created_at)
-		VALUES ($1,1,1,$2,$3,$3,$4) RETURNING id`, uid, fmt.Sprintf("r%d", time.Now().UnixNano()), actual, at).Scan(&id); err != nil {
+	if err := db.QueryRowContext(ctx, `INSERT INTO public.usage_logs (user_id, api_key_id, account_id, request_id, billing_type, total_cost, actual_cost, created_at)
+		VALUES ($1,1,1,$2,$3,$4,$4,$5) RETURNING id`, uid, fmt.Sprintf("r%d", time.Now().UnixNano()), billingTypeHosting, actual, at).Scan(&id); err != nil {
 		t.Fatalf("seed usage: %v", err)
 	}
 	return id
