@@ -779,6 +779,12 @@ type HostingAdmissionSelector interface {
 	SelectRequestAdmission(ctx context.Context, userID int64, now time.Time) (hosting.RequestAdmission, hosting.Admission, error)
 }
 
+// HostingUsageLimitsReader reads pure-hosting T3 Usage -> Limits snapshots without DB writes.
+// *hosting.Runtime implements this interface.
+type HostingUsageLimitsReader interface {
+	ReadUserT3UsageLimits(ctx context.Context, userID int64, now time.Time) ([]hosting.T3UsageLimitAccount, error)
+}
+
 // GatewayService handles API gateway operations
 type GatewayService struct {
 	accountRepo           AccountRepository
@@ -819,14 +825,35 @@ type GatewayService struct {
 	balanceNotifyService  *BalanceNotifyService
 	userPlatformQuotaRepo UserPlatformQuotaRepository
 	hostingRuntime        HostingAdmissionSelector
+	hostingLimitsReader   HostingUsageLimitsReader
 }
 
-// SetHostingRuntime attaches the hosting runtime used for hosting-group card admission.
+// SetHostingRuntime attaches the hosting runtime used for hosting-group card admission
+// (and, when it implements HostingUsageLimitsReader, read-only T3 usage-limits queries).
 func (s *GatewayService) SetHostingRuntime(rt HostingAdmissionSelector) {
 	if s == nil {
 		return
 	}
 	s.hostingRuntime = rt
+	if lr, ok := rt.(HostingUsageLimitsReader); ok {
+		s.hostingLimitsReader = lr
+	}
+}
+
+// SetHostingUsageLimitsReader attaches the read-only T3 usage-limits reader.
+func (s *GatewayService) SetHostingUsageLimitsReader(lr HostingUsageLimitsReader) {
+	if s == nil {
+		return
+	}
+	s.hostingLimitsReader = lr
+}
+
+// ReadHostingT3UsageLimits delegates pure-hosting read-only T3 usage-limits queries.
+func (s *GatewayService) ReadHostingT3UsageLimits(ctx context.Context, userID int64, now time.Time) ([]hosting.T3UsageLimitAccount, error) {
+	if s == nil || s.hostingLimitsReader == nil {
+		return nil, ErrHostingUnavailable
+	}
+	return s.hostingLimitsReader.ReadUserT3UsageLimits(ctx, userID, now)
 }
 
 // SelectHostingRequestAdmission delegates new-request card selection to the configured hosting runtime.

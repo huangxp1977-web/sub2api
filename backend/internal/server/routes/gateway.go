@@ -186,6 +186,7 @@ func RegisterGatewayRoutes(
 	gateway.Use(gin.HandlerFunc(apiKeyAuth))
 	gateway.Use(hostingGuard)
 	gateway.GET("/sub2api/billing", h.Gateway.KeyBillingInfo)
+	gateway.GET("/t3/usage-limits", h.Gateway.T3UsageLimits)
 	gateway.Use(groupModelAllowlist)
 	gateway.Use(compositeTarget)
 	gateway.Use(requireGroupAnthropic)
@@ -577,7 +578,8 @@ func isAllowedHostingEndpoint(method, fullPath, rawPath string) bool {
 		return target == "/v1/models" ||
 			target == "/v1/models/:model" ||
 			target == "/v1/usage" ||
-			target == "/v1/sub2api/billing"
+			target == "/v1/sub2api/billing" ||
+			target == "/v1/t3/usage-limits"
 	default:
 		return false
 	}

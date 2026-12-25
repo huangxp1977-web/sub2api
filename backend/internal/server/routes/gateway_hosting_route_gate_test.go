@@ -94,6 +94,8 @@ func TestHostingRouteGate_AllowsMessagesAndCountTokens(t *testing.T) {
 	r.GET("/v1/models/:model", okHandler)
 	r.GET("/v1/usage", okHandler)
 	r.GET("/v1/sub2api/billing", okHandler)
+	r.GET("/v1/t3/usage-limits", okHandler)
+	r.POST("/v1/t3/usage-limits", okHandler)
 
 	allowed := []struct {
 		method  string
@@ -106,6 +108,7 @@ func TestHostingRouteGate_AllowsMessagesAndCountTokens(t *testing.T) {
 		{http.MethodGet, "/v1/models/claude-sonnet-4-5", "GET /v1/models/:model"},
 		{http.MethodGet, "/v1/usage", "GET /v1/usage"},
 		{http.MethodGet, "/v1/sub2api/billing", "GET /v1/sub2api/billing"},
+		{http.MethodGet, "/v1/t3/usage-limits", "GET /v1/t3/usage-limits"},
 	}
 
 	for _, tc := range allowed {
@@ -118,6 +121,16 @@ func TestHostingRouteGate_AllowsMessagesAndCountTokens(t *testing.T) {
 			require.Equal(t, tc.wantHit, hit)
 		})
 	}
+
+	t.Run("POST /v1/t3/usage-limits rejected by hostingEndpointGuard", func(t *testing.T) {
+		hit = ""
+		req := httptest.NewRequest(http.MethodPost, "/v1/t3/usage-limits", strings.NewReader(`{}`))
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Contains(t, rec.Body.String(), "invalid_request_error")
+		require.Empty(t, hit)
+	})
 }
 
 func TestHostingRouteGate_StandardAndSubscriptionUnaffected(t *testing.T) {
