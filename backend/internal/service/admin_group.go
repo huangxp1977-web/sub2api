@@ -442,10 +442,15 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	dailyLimit := normalizeLimit(input.DailyLimitUSD)
 	weeklyLimit := normalizeLimit(input.WeeklyLimitUSD)
 	monthlyLimit := normalizeLimit(input.MonthlyLimitUSD)
+	fallbackGroupID := input.FallbackGroupID
 	if subscriptionType == SubscriptionTypeHosting {
 		if platform != PlatformAnthropic {
 			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
 		}
+		if fallbackGroupID != nil && *fallbackGroupID > 0 {
+			return nil, infraerrors.BadRequest("FALLBACK_GROUP_UNSUPPORTED", "hosting groups cannot set fallback group")
+		}
+		fallbackGroupID = nil
 		isExclusive = true
 		dailyLimit = nil
 		weeklyLimit = nil
@@ -523,8 +528,8 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 
 	// 校验降级分组
-	if input.FallbackGroupID != nil {
-		if err := s.validateFallbackGroup(ctx, 0, *input.FallbackGroupID); err != nil {
+	if fallbackGroupID != nil {
+		if err := s.validateFallbackGroup(ctx, 0, *fallbackGroupID); err != nil {
 			return nil, err
 		}
 	}
@@ -632,7 +637,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		AudioTTSPricePerMillionChars:    audioTTSPricePerMillionChars,
 		AudioSTTPricePerHour:            audioSTTPricePerHour,
 		ClaudeCodeOnly:                  input.ClaudeCodeOnly,
-		FallbackGroupID:                 input.FallbackGroupID,
+		FallbackGroupID:                 fallbackGroupID,
 		FallbackGroupIDOnInvalidRequest: fallbackOnInvalidRequest,
 		ModelRouting:                    input.ModelRouting,
 		MCPXMLInject:                    mcpXMLInject,
@@ -1009,6 +1014,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.FallbackGroupID != nil {
 		// 校验降级分组
 		if *input.FallbackGroupID > 0 {
+			if group.IsHostingType() {
+				return nil, infraerrors.BadRequest("FALLBACK_GROUP_UNSUPPORTED", "hosting groups cannot set fallback group")
+			}
 			if err := s.validateFallbackGroup(ctx, id, *input.FallbackGroupID); err != nil {
 				return nil, err
 			}
@@ -1017,6 +1025,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 			// 传入 0 或负数表示清除降级分组
 			group.FallbackGroupID = nil
 		}
+	}
+	if group.IsHostingType() {
+		group.FallbackGroupID = nil
 	}
 	fallbackOnInvalidRequest := group.FallbackGroupIDOnInvalidRequest
 	if input.FallbackGroupIDOnInvalidRequest != nil {
@@ -1397,9 +1408,33 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 	return s.groupRepo.UpdateSortOrders(ctx, updates)
 }
 
+func (s *adminServiceImpl) ensureSingleActiveHostingGroupForUser(ctx context.Context, userID, targetGroupID int64) error {
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	for _, allowedGroupID := range user.AllowedGroups {
+		if allowedGroupID == targetGroupID {
+			continue
+		}
+		existing, err := s.groupRepo.GetByIDLite(ctx, allowedGroupID)
+		if err != nil {
+			if errors.Is(err, ErrGroupNotFound) {
+				continue
+			}
+			return err
+		}
+		if existing != nil && existing.IsHostingType() && existing.IsActive() {
+			return ErrUserHostingGroupLimitExceeded
+		}
+	}
+	return nil
+}
+
 // AdminCreateUserAPIKey 管理员为指定用户代建 API Key。
 // 允许绑定 portal_key_hidden=true 的分组，且不走用户自助创建的限流/数量上限；
-// 订阅分组仍需校验用户持有有效订阅，专属标准分组在事务内自动授予 allowed_groups。
+// 订阅分组仍需校验用户持有有效订阅，专属标准分组和托管分组在事务内自动授予 allowed_groups。
+// 托管分组还要求同一用户至多授权 1 个活跃托管分组。
 func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int64, input AdminCreateUserAPIKeyInput) (*APIKey, error) {
 	name := strings.TrimSpace(input.Name)
 	if name == "" {
@@ -1452,6 +1487,10 @@ func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int
 				}
 				return nil, err
 			}
+		} else if group.IsHostingType() {
+			if err := s.ensureSingleActiveHostingGroupForUser(ctx, userID, group.ID); err != nil {
+				return nil, err
+			}
 		}
 		gid := group.ID
 		groupID = &gid
@@ -1486,7 +1525,7 @@ func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int
 		apiKey.ExpiresAt = &expiresAt
 	}
 
-	if group != nil && group.IsExclusive && !group.IsSubscriptionType() {
+	if group != nil && (group.IsHostingType() || (group.IsExclusive && !group.IsSubscriptionType())) {
 		opCtx := ctx
 		var tx *dbent.Tx
 		if s.entClient == nil {
@@ -1502,6 +1541,9 @@ func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int
 		}
 
 		if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, userID, group.ID); addErr != nil {
+			if errors.Is(addErr, ErrUserHostingGroupLimitExceeded) {
+				return nil, addErr
+			}
 			return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
 		}
 		if err := s.apiKeyRepo.Create(opCtx, apiKey); err != nil {
@@ -1599,14 +1641,18 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 				}
 				return nil, err
 			}
+		} else if group.IsHostingType() {
+			if err := s.ensureSingleActiveHostingGroupForUser(ctx, apiKey.UserID, *groupID); err != nil {
+				return nil, err
+			}
 		}
 
 		gid := *groupID
 		apiKey.GroupID = &gid
 		apiKey.Group = group
 
-		// 专属标准分组：使用事务保证「添加分组权限」与「更新 API Key」的原子性
-		if group.IsExclusive && !group.IsSubscriptionType() {
+		// 专属标准分组或托管分组：使用事务保证「添加分组权限」与「更新 API Key」的原子性
+		if group.IsHostingType() || (group.IsExclusive && !group.IsSubscriptionType()) {
 			opCtx := ctx
 			var tx *dbent.Tx
 			if s.entClient == nil {
@@ -1622,6 +1668,9 @@ func (s *adminServiceImpl) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID i
 			}
 
 			if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, apiKey.UserID, gid); addErr != nil {
+				if errors.Is(addErr, ErrUserHostingGroupLimitExceeded) {
+					return nil, addErr
+				}
 				return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
 			}
 			if err := s.apiKeyRepo.Update(opCtx, apiKey, APIKeyUpdateFields{GroupID: true}); err != nil {
@@ -1704,6 +1753,9 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 	}
 	if newGroup.IsSubscriptionType() {
 		return nil, infraerrors.BadRequest("GROUP_IS_SUBSCRIPTION", "subscription groups are not supported for replacement")
+	}
+	if newGroup.IsHostingType() {
+		return nil, infraerrors.BadRequest("GROUP_IS_HOSTING", "hosting groups are not supported for replacement")
 	}
 
 	// 事务保证原子性

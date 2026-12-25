@@ -1400,16 +1400,99 @@ func emailAliasUniquenessLockKey(email string) string {
 
 func (r *userRepository) AddGroupToAllowedGroups(ctx context.Context, userID int64, groupID int64) error {
 	client := clientFromContext(ctx, r.client)
-	err := client.UserAllowedGroup.Create().
+	var subscriptionType, status string
+	groupErr := scanSingleRow(
+		ctx,
+		client,
+		`SELECT subscription_type, status FROM groups WHERE id = $1 AND deleted_at IS NULL`,
+		[]any{groupID},
+		&subscriptionType,
+		&status,
+	)
+	if groupErr != nil && !errors.Is(groupErr, sql.ErrNoRows) {
+		return groupErr
+	}
+
+	var ownedTx *dbent.Tx
+	exec := client
+	if groupErr == nil && subscriptionType == service.SubscriptionTypeHosting && status == service.StatusActive {
+		if dbent.TxFromContext(ctx) == nil {
+			tx, txErr := r.client.Tx(ctx)
+			if txErr == nil {
+				ownedTx = tx
+				defer func() { _ = ownedTx.Rollback() }()
+				exec = ownedTx.Client()
+			} else if !errors.Is(txErr, dbent.ErrTxStarted) {
+				return txErr
+			}
+		}
+
+		// Serialize concurrent hosting group grants for the same user.
+		var lockedUserID int64
+		if lockErr := scanSingleRow(
+			ctx,
+			exec,
+			`SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+			[]any{userID},
+			&lockedUserID,
+		); lockErr != nil && !errors.Is(lockErr, sql.ErrNoRows) {
+			return lockErr
+		}
+
+		recheckErr := scanSingleRow(
+			ctx,
+			exec,
+			`SELECT subscription_type, status FROM groups WHERE id = $1 AND deleted_at IS NULL FOR SHARE`,
+			[]any{groupID},
+			&subscriptionType,
+			&status,
+		)
+		if recheckErr != nil && !errors.Is(recheckErr, sql.ErrNoRows) {
+			return recheckErr
+		}
+		if recheckErr == nil && subscriptionType == service.SubscriptionTypeHosting && status == service.StatusActive {
+			var hasOtherActiveHosting bool
+			if checkErr := scanSingleRow(
+				ctx,
+				exec,
+				`SELECT EXISTS (
+					SELECT 1 FROM user_allowed_groups uag
+					JOIN groups g ON g.id = uag.group_id
+					WHERE uag.user_id = $1
+					  AND uag.group_id <> $2
+					  AND g.deleted_at IS NULL
+					  AND g.status = $3
+					  AND g.subscription_type = $4
+				)`,
+				[]any{userID, groupID, service.StatusActive, service.SubscriptionTypeHosting},
+				&hasOtherActiveHosting,
+			); checkErr != nil {
+				return checkErr
+			}
+			if hasOtherActiveHosting {
+				return service.ErrUserHostingGroupLimitExceeded
+			}
+		}
+	}
+
+	err := exec.UserAllowedGroup.Create().
 		SetUserID(userID).
 		SetGroupID(groupID).
 		OnConflictColumns(userallowedgroup.FieldUserID, userallowedgroup.FieldGroupID).
 		DoNothing().
 		Exec(ctx)
 	if isSQLNoRowsError(err) {
-		return nil
+		err = nil
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	if ownedTx != nil {
+		if err := ownedTx.Commit(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (r *userRepository) RemoveGroupFromAllowedGroups(ctx context.Context, groupID int64) (int64, error) {

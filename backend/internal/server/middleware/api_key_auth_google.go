@@ -169,6 +169,7 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 		}
 
 		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
+		isHostingType := apiKey.Group != nil && apiKey.Group.IsHostingType()
 		if isSubscriptionType && subscriptionService != nil {
 			subscription, err := subscriptionService.GetActiveSubscription(
 				c.Request.Context(),
@@ -204,7 +205,16 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *service.APIKeyService, subs
 			if subscription != nil {
 				c.Set(string(ContextKeySubscription), subscription)
 			}
+		} else if isSubscriptionType {
+			abortWithGoogleError(c, 403, "No active subscription found for this group")
+			return
+		} else if isHostingType {
+			// 托管模式不读取订阅或钱包余额（非托管端点会在后续路由门禁拒绝）。
 		} else {
+			if apiKey.Group != nil && apiKey.Group.SubscriptionType != "" && apiKey.Group.SubscriptionType != service.SubscriptionTypeStandard {
+				abortWithGoogleError(c, 503, "Group billing mode is unavailable")
+				return
+			}
 			if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
 				abortWithGoogleError(c, 403, "Insufficient account balance")
 				return

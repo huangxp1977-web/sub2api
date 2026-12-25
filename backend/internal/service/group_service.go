@@ -9,9 +9,10 @@ import (
 )
 
 var (
-	ErrGroupNotFound = infraerrors.NotFound("GROUP_NOT_FOUND", "group not found")
-	ErrGroupExists   = infraerrors.Conflict("GROUP_EXISTS", "group name already exists")
-	ErrGroupNotEmpty = infraerrors.Conflict("GROUP_NOT_EMPTY", "group contains accounts")
+	ErrGroupNotFound                 = infraerrors.NotFound("GROUP_NOT_FOUND", "group not found")
+	ErrGroupExists                   = infraerrors.Conflict("GROUP_EXISTS", "group name already exists")
+	ErrGroupNotEmpty                 = infraerrors.Conflict("GROUP_NOT_EMPTY", "group contains accounts")
+	ErrUserHostingGroupLimitExceeded = infraerrors.Conflict("USER_HOSTING_GROUP_LIMIT_EXCEEDED", "user already has an active hosting group")
 )
 
 type GroupRepository interface {

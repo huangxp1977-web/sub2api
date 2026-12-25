@@ -339,8 +339,9 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 	}
 
 	identityTrace.reason = "permission_ineligible"
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	if apiKey.Group == nil || !apiKey.Group.IsSubscriptionType() {
+	// 余额模式在途预留：仅 standard（或未分组）模式预占钱包余额；
+	// subscription 走订阅在途预占，hosting 不预占钱包余额（卡级在途预占在后续任务接入）。
+	if apiKey.Group == nil || apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard {
 		inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 		if err != nil {
 			reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
@@ -801,7 +802,7 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 	var hostingObservation service.HostingUsageObservation
 	hostingObservationFrozen := false
 	var fallbackGroupID *int64
-	if apiKey.Group != nil && !apiKey.Group.IsSubscriptionType() {
+	if apiKey.Group != nil && (apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard) {
 		fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
 	}
 	fallbackUsed := false
@@ -1334,6 +1335,7 @@ func (h *GatewayHandler) messages(c *gin.Context, canonical bool, subscriptions 
 						}
 						if fallbackGroup.Platform != service.PlatformAnthropic ||
 							fallbackGroup.IsSubscriptionType() ||
+							fallbackGroup.IsHostingType() ||
 							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
 							reqLog.Warn("gateway.fallback_group_invalid",
 								zap.Int64("fallback_group_id", fallbackGroup.ID),
@@ -2138,6 +2140,27 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 			}
 		}
 
+		if usageData != nil {
+			resp["usage"] = usageData
+		}
+		if dailyUsage != nil {
+			resp["daily_usage"] = dailyUsage
+		}
+		if modelStats != nil {
+			resp["model_stats"] = modelStats
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
+	// 托管模式：不读取 user_subscriptions，也不暴露钱包余额
+	if apiKey.Group != nil && apiKey.Group.IsHostingType() {
+		resp := gin.H{
+			"mode":     "unrestricted",
+			"isValid":  true,
+			"planName": apiKey.Group.Name,
+			"unit":     "USD",
+		}
 		if usageData != nil {
 			resp["usage"] = usageData
 		}

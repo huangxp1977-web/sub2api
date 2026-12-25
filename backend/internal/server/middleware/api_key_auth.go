@@ -206,6 +206,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		var subscription *service.UserSubscription
 		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
+		isHostingType := apiKey.Group != nil && apiKey.Group.IsHostingType()
 
 		// 倍率自省不需要订阅数据；/v1/usage 仍保留原有订阅读取行为。
 		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest {
@@ -270,11 +271,12 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					}
 					return
 				}
+			} else if isSubscriptionType {
+				abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
+				return
+			} else if isHostingType {
+				// 托管模式：准入与双窗控额在请求执行层完成，不查 user_subscriptions 或钱包余额。
 			} else {
-				if isSubscriptionType {
-					abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
-					return
-				}
 				if apiKey.Group != nil && apiKey.Group.SubscriptionType != "" && apiKey.Group.SubscriptionType != service.SubscriptionTypeStandard {
 					AbortWithError(c, 503, "BILLING_SERVICE_ERROR", "Group billing mode is unavailable")
 					return
@@ -450,6 +452,9 @@ func validateAPIKeyGroupAllowed(apiKey *service.APIKey) bool {
 	group := apiKey.Group
 	if group.IsSubscriptionType() {
 		return true
+	}
+	if group.IsHostingType() {
+		return apiKey.User.CanBindGroup(group.ID, true)
 	}
 	return apiKey.User.CanBindGroup(group.ID, group.IsExclusive)
 }
