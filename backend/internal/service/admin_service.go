@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -144,6 +146,14 @@ type AdminService interface {
 	BatchDeleteRedeemCodes(ctx context.Context, ids []int64) (int64, error)
 	ExpireRedeemCode(ctx context.Context, id int64) (*RedeemCode, error)
 	ResetAccountQuota(ctx context.Context, id int64) error
+
+	// Hosting management (admin)
+	IssueHostingCard(ctx context.Context, input IssueHostingCardInput) (*hosting.Card, error)
+	ListHostingCards(ctx context.Context, userID int64) ([]hosting.CardState, error)
+	PublishHostingPolicy(ctx context.Context, input PublishHostingPolicyInput) (*hosting.PolicyVersion, error)
+	ListHostingPolicies(ctx context.Context) ([]hosting.PolicyVersion, error)
+	ResolveHostingPendingAttribution(ctx context.Context, input ResolveHostingAttributionInput) (*ResolveHostingAttributionResult, error)
+	ConvertGroupToHosting(ctx context.Context, groupID int64, input ConvertGroupToHostingInput) (*ConvertGroupToHostingResult, error)
 }
 
 type AdminGroupOperation string
@@ -736,6 +746,8 @@ type adminServiceImpl struct {
 	affiliateService     adminRechargeAffiliateAccruer
 	compositeRouteRepo   CompositeModelRouteRepository
 	compositeResolver    *CompositeRouteResolver
+	hostingRuntime       *hosting.Runtime
+	primaryDB            *sql.DB
 	// 分组平台变更后用来失效渠道缓存；可为 nil（缓存会在 TTL 到期后自然重建）
 	channelCacheInvalidator ChannelCacheInvalidator
 }
