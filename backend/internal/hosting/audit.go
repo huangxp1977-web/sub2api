@@ -68,19 +68,20 @@ type AuditAttributionIssue struct {
 
 // AuditCardSummary summarizes windows, attributions, and native actual_cost per card.
 type AuditCardSummary struct {
-	CardID        int64      `json:"card_id"`
-	UserID        int64      `json:"user_id"`
-	Ordinal       int        `json:"ordinal"`
-	PlanCode      *string    `json:"plan_code,omitempty"`
-	EffectiveAt   time.Time  `json:"effective_at"`
-	ExpiresAt     *time.Time `json:"expires_at,omitempty"`
-	IsCurrent     bool       `json:"is_current"`
-	Active        bool       `json:"active"`
-	Window5hCount int        `json:"window_5h_count"`
-	Window7dCount int        `json:"window_7d_count"`
-	AssignedCount int        `json:"assigned_count"`
-	PendingCount  int        `json:"pending_count"`
-	ActualCostSum float64    `json:"actual_cost_sum"`
+	CardID           int64      `json:"card_id"`
+	UserID           int64      `json:"user_id"`
+	Ordinal          int        `json:"ordinal"`
+	PlanCode         *string    `json:"plan_code,omitempty"`
+	EffectiveAt      time.Time  `json:"effective_at"`
+	ExpiresAt        *time.Time `json:"expires_at,omitempty"`
+	IsCurrent        bool       `json:"is_current"`
+	Active           bool       `json:"active"`
+	Window5hCount    int        `json:"window_5h_count"`
+	Window7dCount    int        `json:"window_7d_count"`
+	AssignedCount    int        `json:"assigned_count"`
+	LateSettledCount int        `json:"late_settled_count,omitempty"`
+	PendingCount     int        `json:"pending_count"`
+	ActualCostSum    float64    `json:"actual_cost_sum"`
 }
 
 // AuditReport is the read-only reconciliation snapshot of the three hosting
@@ -92,6 +93,7 @@ type AuditReport struct {
 	WindowCount             int                        `json:"window_count"`
 	AttributionCount        int                        `json:"attribution_count"`
 	PendingAttributionCount int                        `json:"pending_attribution_count"`
+	LateSettledCount        int                        `json:"late_settled_count,omitempty"`
 	CardTermIssues          []AuditCardTermIssue       `json:"card_term_issues,omitempty"`
 	NullPlanCodeCards       []AuditNullPlanCodeCard    `json:"null_plan_code_cards,omitempty"`
 	MultipleCurrentUsers    []AuditMultipleCurrentUser `json:"multiple_current_users,omitempty"`
@@ -127,38 +129,45 @@ func isNilQuerier(q Querier) bool {
 	}
 }
 
-// beijingLocation loads Asia/Shanghai from system tzdata and falls back to the
-// fixed +08:00 zone so minimal container images without tzdata behave identically.
-func beijingLocation() *time.Location {
-	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil && loc != nil {
-		return loc
+// validLateSettledEvidence validates cross-expiry late-settlement proofs
+// against the exact hosting_record_v1/<usage_log_id>/<card_id>/<admitted_at>
+// contract enforced by repo.go (recordEvidenceJoin/assignedUsageTime) and
+// record_recovery.go (recordIntentEvidence/canSettleAcrossExpiry).
+func validLateSettledEvidence(usageLogID int64, card Card, usageCreatedAt time.Time, evidence string) bool {
+	if usageLogID <= 0 || card.CardID <= 0 || card.ExpiresAt == nil || usageCreatedAt.Before(*card.ExpiresAt) {
+		return false
 	}
-	return BeijingLocation
-}
-
-// beijingCalendarMonthExpiry computes the clamped calendar-month expiry in
-// Asia/Shanghai (matching PG AT TIME ZONE 'Asia/Shanghai' + interval '1 month').
-func beijingCalendarMonthExpiry(effective time.Time, loc *time.Location) time.Time {
-	in := effective.In(loc)
-	y, m, d := in.Date()
-	h, min, s, ns := in.Hour(), in.Minute(), in.Second(), in.Nanosecond()
-	firstOfNext := time.Date(y, m+1, 1, 0, 0, 0, 0, loc)
-	lastDay := firstOfNext.AddDate(0, 1, -1).Day()
-	if d > lastDay {
-		d = lastDay
+	prefix := fmt.Sprintf("hosting_record_v1/%d/%d/", usageLogID, card.CardID)
+	if !strings.HasPrefix(evidence, prefix) {
+		return false
 	}
-	return time.Date(y, m+1, d, h, min, s, ns, loc).UTC()
+	stamp := evidence[len(prefix):]
+	admittedAt, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil || admittedAt.Year() < 1 || admittedAt.Year() > 9999 || admittedAt.Nanosecond()%1000 != 0 {
+		return false
+	}
+	if stamp != admittedAt.UTC().Format(time.RFC3339Nano) {
+		return false
+	}
+	return admittedAt.Before(usageCreatedAt) && ValidateCardInterval(card, admittedAt) == nil
 }
 
 // AuditHostingData performs a strictly read-only inspection (SELECT only) of
 // hosting.card, hosting.card_window, and hosting.usage_attribution against
 // public.usage_logs using the Phase 1 schema (without usage_at).
+//
+// Callers wanting a single cross-table snapshot should execute this inside
+// BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY.
+//
+// Assigned rows with u.created_at >= card.ExpiresAt carrying a strictly valid
+// hosting_record_v1/<usage_log_id>/<card_id>/<admitted_at> late-settlement
+// proof (matching repo.go's assignedUsageTime) are treated as valid, counted
+// in LateSettledCount, and included in CardSummary.AssignedCount/ActualCostSum.
 func (r *Runtime) AuditHostingData(ctx context.Context, now time.Time) (*AuditReport, error) {
 	if r == nil || isNilQuerier(r.qu) {
 		return nil, fmt.Errorf("hosting audit: nil runtime or querier")
 	}
 
-	loc := beijingLocation()
 	cards, err := r.loadAuditCards(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("hosting audit cards: %w", err)
@@ -186,7 +195,7 @@ func (r *Runtime) AuditHostingData(ctx context.Context, now time.Time) (*AuditRe
 
 	for _, c := range cards {
 		cardByID[c.CardID] = c
-		expectedExp := beijingCalendarMonthExpiry(c.EffectiveAt, loc)
+		expectedExp := BeijingCalendarMonthExpiry(c.EffectiveAt)
 		switch {
 		case c.ExpiresAt == nil:
 			report.CardTermIssues = append(report.CardTermIssues, AuditCardTermIssue{
@@ -385,17 +394,29 @@ func (r *Runtime) AuditHostingData(ctx context.Context, now time.Time) (*AuditRe
 				report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "user_mismatch", &card.UserID))
 				rowInvalid = true
 			}
-			if a.UsageCreatedAt.Time.Before(card.EffectiveAt) || (card.ExpiresAt != nil && !a.UsageCreatedAt.Time.Before(*card.ExpiresAt)) {
-				report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "usage_outside_card_term", &card.UserID))
-				rowInvalid = true
+			outsideTerm := a.UsageCreatedAt.Time.Before(card.EffectiveAt) || (card.ExpiresAt != nil && !a.UsageCreatedAt.Time.Before(*card.ExpiresAt))
+			lateSettled := false
+			if outsideTerm {
+				if a.EvidenceRef.Valid && validLateSettledEvidence(a.UsageLogID, card, a.UsageCreatedAt.Time, a.EvidenceRef.String) {
+					lateSettled = true
+				} else {
+					report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "usage_outside_card_term", &card.UserID))
+					rowInvalid = true
+				}
 			}
 			if !finiteWindowAmount(a.ActualCost.Float64) {
 				report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "invalid_actual_cost", &card.UserID))
 				rowInvalid = true
 			}
 			if !rowInvalid {
+				if lateSettled {
+					report.LateSettledCount++
+				}
 				if s := summaryByID[card.CardID]; s != nil {
 					s.AssignedCount++
+					if lateSettled {
+						s.LateSettledCount++
+					}
 					s.ActualCostSum += a.ActualCost.Float64
 				}
 			}

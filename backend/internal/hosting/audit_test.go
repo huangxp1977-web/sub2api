@@ -282,3 +282,128 @@ func TestAuditHostingData_RejectsNilRuntimeAndPropagatesQueryError(t *testing.T)
 		t.Fatalf("sqlmock expectations not met: %v", err)
 	}
 }
+
+func TestAuditHostingData_ValidLateSettledEvidencePassesAndCountsInSummary(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	// Card 1: 2026-12-01 00:00+08 -> 2027-01-01 00:00+08
+	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	c1Exp := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+
+	admittedMicro := c1Exp.Add(-30 * time.Second).Add(123456 * time.Microsecond)
+	lateCreated := c1Exp.Add(2 * time.Minute)
+	validRef := "hosting_record_v1/3001/1/" + admittedMicro.UTC().Format(time.RFC3339Nano)
+
+	// Also verify exact expiry boundary with whole-second canonical UTC timestamp.
+	admittedSec := c1Exp.Add(-time.Minute)
+	validBoundaryRef := "hosting_record_v1/3002/1/" + admittedSec.UTC().Format(time.RFC3339Nano)
+
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
+		auditCardRows().
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true),
+	)
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(
+		auditWindowRows().
+			AddRow(int64(11), int64(1), "5h", c1Eff, c1Eff.Add(5*time.Hour), 30.0, "verified", "ev:w:11"),
+	)
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
+		auditAttributionRows().
+			AddRow(int64(3000), "assigned", int64(1), nil, "ev:a:3000", c1Eff.Add(time.Hour), int64(3000), int64(10), c1Eff.Add(30*time.Minute), 1.25).
+			AddRow(int64(3001), "assigned", int64(1), nil, validRef, lateCreated.Add(time.Second), int64(3001), int64(10), lateCreated, 2.50).
+			AddRow(int64(3002), "assigned", int64(1), nil, validBoundaryRef, c1Exp.Add(time.Second), int64(3002), int64(10), c1Exp, 3.00),
+	)
+
+	report, err := NewRuntime(db).AuditHostingData(context.Background(), now)
+	if err != nil {
+		t.Fatalf("AuditHostingData returned error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations not met: %v", err)
+	}
+
+	if report.BlockingErrorCount != 0 {
+		t.Fatalf("BlockingErrorCount = %d, want 0; issues=%+v", report.BlockingErrorCount, report.AttributionIssues)
+	}
+	if len(report.AttributionIssues) != 0 {
+		t.Fatalf("AttributionIssues = %+v, want empty", report.AttributionIssues)
+	}
+	if report.LateSettledCount != 2 {
+		t.Fatalf("LateSettledCount = %d, want 2", report.LateSettledCount)
+	}
+	if len(report.CardSummaries) != 1 {
+		t.Fatalf("CardSummaries = %+v, want 1", report.CardSummaries)
+	}
+	s := report.CardSummaries[0]
+	if s.AssignedCount != 3 || s.LateSettledCount != 2 || math.Abs(s.ActualCostSum-6.75) > 1e-9 {
+		t.Fatalf("unexpected card summary: %+v", s)
+	}
+}
+
+func TestAuditHostingData_InvalidLateSettledEvidenceFlaggedOutsideCardTerm(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	c1Exp := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
+	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
+	lateCreated := c1Exp.Add(5 * time.Minute)
+	inTerm := c1Exp.Add(-time.Minute)
+
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
+		auditCardRows().
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true),
+	)
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(auditWindowRows())
+	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
+		auditAttributionRows().
+			// Wrong card_id
+			AddRow(int64(4001), "assigned", int64(1), nil, "hosting_record_v1/4001/99/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4001), int64(10), lateCreated, 1.0).
+			// Wrong usage_log_id
+			AddRow(int64(4002), "assigned", int64(1), nil, "hosting_record_v1/9999/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4002), int64(10), lateCreated, 1.0).
+			// admitted_at at card expiry (outside [effective_at, expires_at))
+			AddRow(int64(4003), "assigned", int64(1), nil, "hosting_record_v1/4003/1/"+c1Exp.Format(time.RFC3339Nano), lateCreated, int64(4003), int64(10), lateCreated, 1.0).
+			// admitted_at before card effective_at
+			AddRow(int64(4004), "assigned", int64(1), nil, "hosting_record_v1/4004/1/"+c1Eff.Add(-time.Second).Format(time.RFC3339Nano), lateCreated, int64(4004), int64(10), lateCreated, 1.0).
+			// Unparseable timestamp / trailing suffix
+			AddRow(int64(4005), "assigned", int64(1), nil, "hosting_record_v1/4005/1/2026-02-30T12:00:00Z", lateCreated, int64(4005), int64(10), lateCreated, 1.0).
+			// Non-canonical trailing zeros (rejected by repo.go regex)
+			AddRow(int64(4006), "assigned", int64(1), nil, "hosting_record_v1/4006/1/2026-12-31T15:59:00.100000Z", lateCreated, int64(4006), int64(10), lateCreated, 1.0).
+			// Non-UTC offset
+			AddRow(int64(4007), "assigned", int64(1), nil, "hosting_record_v1/4007/1/2026-12-31T15:59:00+00:00", lateCreated, int64(4007), int64(10), lateCreated, 1.0).
+			// Sub-microsecond precision (7 fractional digits, rejected by PG regex)
+			AddRow(int64(4008), "assigned", int64(1), nil, "hosting_record_v1/4008/1/2026-12-31T15:59:00.1234567Z", lateCreated, int64(4008), int64(10), lateCreated, 1.0).
+			// Native usage before card effective_at must never be rescued by hosting_record_v1/
+			AddRow(int64(4009), "assigned", int64(1), nil, "hosting_record_v1/4009/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4009), int64(10), c1Eff.Add(-time.Second), 1.0),
+	)
+
+	report, err := NewRuntime(db).AuditHostingData(context.Background(), now)
+	if err != nil {
+		t.Fatalf("AuditHostingData returned error: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("sqlmock expectations not met: %v", err)
+	}
+
+	if report.BlockingErrorCount != 9 || len(report.AttributionIssues) != 9 {
+		t.Fatalf("got BlockingErrorCount=%d issues=%+v, want 9", report.BlockingErrorCount, report.AttributionIssues)
+	}
+	for _, it := range report.AttributionIssues {
+		if it.Reason != "usage_outside_card_term" {
+			t.Fatalf("unexpected reason for log %d: %s", it.UsageLogID, it.Reason)
+		}
+	}
+	if report.LateSettledCount != 0 {
+		t.Fatalf("LateSettledCount = %d, want 0", report.LateSettledCount)
+	}
+	if s := report.CardSummaries[0]; s.AssignedCount != 0 || s.LateSettledCount != 0 || s.ActualCostSum != 0 {
+		t.Fatalf("invalid rows must not enter summary: %+v", s)
+	}
+}
