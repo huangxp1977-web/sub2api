@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/lib/pq"
 )
 
 func TestRecoverSettledUsageExactIDPG(t *testing.T) {
@@ -171,8 +173,18 @@ func TestRecoverSettledUsageAcrossExpiryPG(t *testing.T) {
 		t.Fatalf("assignment readback: %+v, %v", readback, err)
 	}
 	assigned := recoveryAttributionSnapshot(t, ctx, db, id)
-	if _, err := db.ExecContext(ctx, `UPDATE hosting.usage_attribution SET evidence_ref='fabricated' WHERE usage_log_id=$1`, id); err == nil {
-		t.Fatal("cross-expiry assignment allowed evidence drift")
+	for _, tc := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"usage_at at expiry", `UPDATE hosting.usage_attribution SET usage_at=$2 WHERE usage_log_id=$1`, []any{id, at}},
+		{"usage_at cleared on cross-expiry row", `UPDATE hosting.usage_attribution SET usage_at=NULL WHERE usage_log_id=$1`, []any{id}},
+	} {
+		var pgErr *pq.Error
+		if _, err := db.ExecContext(ctx, tc.query, tc.args...); !errors.As(err, &pgErr) || pgErr.Code != "23514" {
+			t.Fatalf("%s: expected 23514 from check_usage_attribution(), got %v", tc.name, err)
+		}
 	}
 	if got, err := RecoverSettledUsage(ctx, db, scope, id); err != nil || got != want {
 		t.Fatalf("cross-expiry replay: got %+v, %v, want %+v", got, err, want)

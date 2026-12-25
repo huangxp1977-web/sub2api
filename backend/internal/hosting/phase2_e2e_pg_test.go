@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"sync"
@@ -895,9 +896,15 @@ func TestPhase2E2E_PrimaryToBackupFailoverKeepsCardAndRequestedModelCost(t *test
 	require.NoError(t, err)
 
 	// Freeze card once before primary dispatch.
-	frozen, dec, err := rt.SelectRequestAdmission(ctx, userID, now)
-	require.NoError(t, err)
-	require.True(t, dec.Allowed)
+	admissionCalls := 0
+	admitOnce := func() (hosting.RequestAdmission, hosting.Admission) {
+		admissionCalls++
+		a, d, err := rt.SelectRequestAdmission(ctx, userID, now)
+		require.NoError(t, err)
+		require.True(t, d.Allowed)
+		return a, d
+	}
+	frozen, dec := admitOnce()
 	require.Equal(t, card.CardID, frozen.CardID())
 
 	scope := hosting.RequestWindowScope{UserID: userID, SubscriptionID: nil, GroupID: hostGroupID}
@@ -909,81 +916,127 @@ func TestPhase2E2E_PrimaryToBackupFailoverKeepsCardAndRequestedModelCost(t *test
 	}
 	reqCtx := service.WithHostingRequestContext(ctx, hc)
 
-	// Simulate primary failure -> backup failover carrying the same frozen HostingRequestContext.
-	gotHC, ok := service.HostingRequestContextFromContext(reqCtx)
-	require.True(t, ok)
-	require.Equal(t, frozen.CardID(), gotHC.Admission.CardID())
-	require.True(t, gotHC.Admission.AdmittedAt().Equal(frozen.AdmittedAt()))
+	// Simulate primary account failure followed by backup account selection,
+	// reusing the exact same frozen HostingRequestContext without re-selecting a card.
+	var selectedAccountID int64
+	for _, attempt := range []struct {
+		accountID int64
+		fail      bool
+	}{
+		{accountID: primaryAccID, fail: true},
+		{accountID: backupAccID, fail: false},
+	} {
+		curHC, ok := service.HostingRequestContextFromContext(reqCtx)
+		require.True(t, ok)
+		require.Equal(t, frozen.CardID(), curHC.Admission.CardID())
+		require.True(t, curHC.Admission.AdmittedAt().Equal(frozen.AdmittedAt()))
+		if attempt.fail {
+			continue
+		}
+		selectedAccountID = attempt.accountID
+		break
+	}
+	require.Equal(t, 1, admissionCalls, "failover must never re-run SelectRequestAdmission")
+	require.Equal(t, backupAccID, selectedAccountID)
 
 	const requestedModel = "claude-sonnet-4-5"
-	const backupUpstreamModel = "backup-provider-model-alias"
-	const requestedCost = 4.25
+	const backupUpstreamModel = "claude-opus-4-5"
+	tokens := service.UsageTokens{InputTokens: 10000, OutputTokens: 2000}
 
-	var settledLogID int64
-	var settledCardID int64
-	var settledUsageAt time.Time
+	cfg := &config.Config{}
+	cfg.Default.RateMultiplier = 1
+	billing := service.NewBillingService(cfg, nil)
+	resolver := service.NewModelPricingResolver(nil, billing)
+	usageBillingRepo := repository.NewUsageBillingRepository(nil, db)
+	gw := service.NewGatewayService(
+		nil, nil, nil, usageBillingRepo, nil, nil, nil, nil,
+		cfg, nil, nil, billing, nil, nil, nil, nil, &service.DeferredService{},
+		nil, nil, nil, nil, nil, nil, nil, resolver, nil, nil, nil,
+	)
+
+	group := &service.Group{
+		ID:               hostGroupID,
+		Platform:         service.PlatformAnthropic,
+		SubscriptionType: service.SubscriptionTypeHosting,
+		IsExclusive:      true,
+		RateMultiplier:   1,
+	}
+	user := &service.User{ID: userID, Balance: 50.0}
+	apiKey := &service.APIKey{ID: hostKeyID, UserID: userID, User: user, GroupID: &hostGroupID, Group: group}
+	backupAccount := &service.Account{ID: selectedAccountID, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey}
+	// Pass an unrelated subscription to prove hosting ignores it completely.
+	unrelatedSub := &service.UserSubscription{ID: subID, UserID: userID, GroupID: subGroupID}
+
+	expectedRequestedCost, err := billing.CalculateTokenCostForRequest(service.TokenCostRequest{
+		Ctx:            ctx,
+		Model:          requestedModel,
+		Group:          group,
+		Tokens:         tokens,
+		RateMultiplier: 1,
+	})
+	require.NoError(t, err)
+	expectedBackupCost, err := billing.CalculateTokenCostForRequest(service.TokenCostRequest{
+		Ctx:            ctx,
+		Model:          backupUpstreamModel,
+		Group:          group,
+		Tokens:         tokens,
+		RateMultiplier: 1,
+	})
+	require.NoError(t, err)
+	require.Greater(t, math.Abs(expectedRequestedCost.ActualCost-expectedBackupCost.ActualCost), 1e-6,
+		"test requires distinctly priced requested and backup models")
+
+	const reqID = "s5-failover-req-1"
 	task := service.BindHostingRequestContext(reqCtx, func(workerCtx context.Context) {
 		workerHC, ok := service.HostingRequestContextFromContext(workerCtx)
 		require.True(t, ok)
 		require.Equal(t, card.CardID, workerHC.Admission.CardID())
 
-		gid := hostGroupID
-		upModel := backupUpstreamModel
-		usageLog := &service.UsageLog{
-			UserID:         userID,
-			APIKeyID:       hostKeyID,
-			AccountID:      backupAccID,
-			GroupID:        &gid,
-			RequestID:      "s5-failover-req-1",
-			Model:          requestedModel,
-			RequestedModel: requestedModel,
-			UpstreamModel:  &upModel,
-			BillingType:    service.BillingTypeHosting,
-			ActualCost:     requestedCost,
-			TotalCost:      requestedCost,
-			CreatedAt:      now.Add(2 * time.Second),
-		}
-		repo := repository.NewUsageBillingRepository(nil, db)
-		res, applyErr := repo.Apply(workerCtx, &service.UsageBillingCommand{
-			RequestID:        usageLog.RequestID,
-			APIKeyID:         hostKeyID,
-			UserID:           userID,
-			AccountID:        backupAccID,
-			AccountType:      service.AccountTypeAPIKey,
-			Model:            requestedModel,
-			BillingType:      service.BillingTypeHosting,
-			BalanceCost:      99.0, // must be ignored for BillingTypeHosting
-			SubscriptionCost: 99.0, // must be ignored for BillingTypeHosting
-			HostingScope:     workerHC.Scope,
-			HostingAdmission: workerHC.Admission,
-			UsageLog:         usageLog,
+		err := gw.RecordUsage(workerCtx, &service.RecordUsageInput{
+			Result: &service.ForwardResult{
+				RequestID:             reqID,
+				Model:                 requestedModel,
+				UpstreamModel:         backupUpstreamModel,
+				UpstreamResponseModel: backupUpstreamModel,
+				Usage: service.ClaudeUsage{
+					InputTokens:  tokens.InputTokens,
+					OutputTokens: tokens.OutputTokens,
+				},
+			},
+			APIKey:       apiKey,
+			User:         user,
+			Account:      backupAccount,
+			Subscription: unrelatedSub,
+			ChannelUsageFields: service.ChannelUsageFields{
+				OriginalModel:      requestedModel,
+				ChannelMappedModel: backupUpstreamModel,
+				BillingModelSource: service.BillingModelSourceUpstream,
+			},
 		})
-		require.NoError(t, applyErr)
-		require.True(t, res.Applied)
-		require.True(t, res.UsageLogPersisted)
-		require.Nil(t, res.NewBalance)
-		settledLogID = usageLog.ID
+		require.NoError(t, err)
 	})
 	task(context.Background())
-	require.Positive(t, settledLogID)
 
-	// Verify attribution, requested-model actual_cost, and backup account recorded on the same card.
+	// Verify attribution, requested-model actual_cost (not backup model cost), and backup account on the same card.
 	var gotAccountID int64
 	var gotBillingType int8
 	var gotSubID sql.NullInt64
 	var gotReqModel, gotUpModel string
 	var gotActualCost float64
+	var settledCardID int64
+	var settledUsageAt time.Time
 	require.NoError(t, db.QueryRowContext(ctx,
 		`SELECT u.account_id, u.billing_type, u.subscription_id, u.requested_model, u.upstream_model, u.actual_cost, a.card_id, a.usage_at
 		 FROM public.usage_logs u JOIN hosting.usage_attribution a ON a.usage_log_id = u.id
-		 WHERE u.id = $1`, settledLogID).Scan(
+		 WHERE u.request_id = $1 AND u.api_key_id = $2`, reqID, hostKeyID).Scan(
 		&gotAccountID, &gotBillingType, &gotSubID, &gotReqModel, &gotUpModel, &gotActualCost, &settledCardID, &settledUsageAt))
 	require.Equal(t, backupAccID, gotAccountID)
 	require.Equal(t, service.BillingTypeHosting, gotBillingType)
 	require.False(t, gotSubID.Valid)
 	require.Equal(t, requestedModel, gotReqModel)
 	require.Equal(t, backupUpstreamModel, gotUpModel)
-	require.InDelta(t, requestedCost, gotActualCost, 1e-9)
+	require.InDelta(t, expectedRequestedCost.ActualCost, gotActualCost, 1e-9)
+	require.Greater(t, math.Abs(expectedBackupCost.ActualCost-gotActualCost), 1e-6)
 	require.Equal(t, card.CardID, settledCardID)
 	require.True(t, settledUsageAt.Equal(frozen.AdmittedAt()))
 
@@ -993,7 +1046,7 @@ func TestPhase2E2E_PrimaryToBackupFailoverKeepsCardAndRequestedModelCost(t *test
 		require.NoError(t, err)
 		require.NotNil(t, st)
 		require.False(t, st.Pending)
-		require.InDelta(t, requestedCost, st.UsedUSD, 1e-9)
+		require.InDelta(t, expectedRequestedCost.ActualCost, st.UsedUSD, 1e-9)
 	}
 
 	// Verify wallet balance and subscription counters are completely untouched.
