@@ -436,11 +436,21 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	if subscriptionType == "" {
 		subscriptionType = SubscriptionTypeStandard
 	}
+	isExclusive := input.IsExclusive
 
 	// 限额字段：nil/负数 表示"无限制"，0 表示"不允许用量"，正数表示具体限额
 	dailyLimit := normalizeLimit(input.DailyLimitUSD)
 	weeklyLimit := normalizeLimit(input.WeeklyLimitUSD)
 	monthlyLimit := normalizeLimit(input.MonthlyLimitUSD)
+	if subscriptionType == SubscriptionTypeHosting {
+		if platform != PlatformAnthropic {
+			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
+		}
+		isExclusive = true
+		dailyLimit = nil
+		weeklyLimit = nil
+		monthlyLimit = nil
+	}
 
 	// 图片价格：负数表示清除（使用默认价格），0 保留（表示免费）
 	imagePrice1K := normalizePrice(input.ImagePrice1K)
@@ -584,7 +594,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		I18n:                            i18n,
 		Platform:                        platform,
 		RateMultiplier:                  input.RateMultiplier,
-		IsExclusive:                     input.IsExclusive,
+		IsExclusive:                     isExclusive,
 		PortalKeyHidden:                 input.PortalKeyHidden,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
@@ -736,6 +746,10 @@ func (s *adminServiceImpl) validateFallbackGroup(ctx context.Context, currentGro
 		if nextID == fallbackGroupID && fallbackGroup.ClaudeCodeOnly {
 			return fmt.Errorf("fallback group cannot have claude_code_only enabled")
 		}
+		// 托管分组不得作为其他分组的降级目标
+		if fallbackGroup.IsHostingType() {
+			return infraerrors.BadRequest("FALLBACK_GROUP_IS_HOSTING", "hosting groups cannot be used as fallback group")
+		}
 
 		if fallbackGroup.FallbackGroupID == nil {
 			return nil
@@ -755,6 +769,9 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 	if subscriptionType == SubscriptionTypeSubscription {
 		return fmt.Errorf("subscription groups cannot set invalid request fallback")
 	}
+	if subscriptionType == SubscriptionTypeHosting {
+		return infraerrors.BadRequest("INVALID_REQUEST_FALLBACK_UNSUPPORTED", "hosting groups cannot set invalid request fallback")
+	}
 	if currentGroupID > 0 && currentGroupID == fallbackGroupID {
 		return fmt.Errorf("cannot set self as invalid request fallback group")
 	}
@@ -768,6 +785,9 @@ func (s *adminServiceImpl) validateFallbackGroupOnInvalidRequest(ctx context.Con
 	}
 	if fallbackGroup.SubscriptionType == SubscriptionTypeSubscription {
 		return fmt.Errorf("fallback group cannot be subscription type")
+	}
+	if fallbackGroup.IsHostingType() {
+		return infraerrors.BadRequest("FALLBACK_GROUP_IS_HOSTING", "fallback group cannot be hosting type")
 	}
 	if fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
 		return fmt.Errorf("fallback group cannot have invalid request fallback configured")
@@ -848,6 +868,15 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.MonthlyLimitUSD != nil {
 		group.MonthlyLimitUSD = normalizeLimit(input.MonthlyLimitUSD)
+	}
+	if group.IsHostingType() {
+		if group.Platform != PlatformAnthropic {
+			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
+		}
+		group.IsExclusive = true
+		group.DailyLimitUSD = nil
+		group.WeeklyLimitUSD = nil
+		group.MonthlyLimitUSD = nil
 	}
 	// 图片生成计费配置：负数表示清除（使用默认价格）
 	if input.AllowImageGeneration != nil {
