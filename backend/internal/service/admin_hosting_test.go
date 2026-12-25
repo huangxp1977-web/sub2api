@@ -35,7 +35,7 @@ func (s *hostingCacheInvalidatorSpy) InvalidateAuthCacheByGroupID(_ context.Cont
 }
 
 func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *testing.T) {
-	t.Run("jan 31 clamps to feb 28 in Beijing time, increments ordinal, defaults plan_code, and sets current", func(t *testing.T) {
+	t.Run("jan 31 clamps to feb 28 in Beijing time, increments ordinal, and defaults plan_code", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer db.Close()
@@ -68,15 +68,6 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		mock.ExpectQuery(`INSERT INTO hosting\.card`).
 			WithArgs(int64(7), 2, "default", wantEffUTC, &wantExpUTC, "order:2").
 			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(12)))
-		mock.ExpectQuery(`SELECT user_id FROM hosting\.card WHERE card_id=\$1`).
-			WithArgs(int64(12)).
-			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(7)))
-		mock.ExpectExec(`UPDATE hosting\.card SET is_current=false WHERE user_id=\$1`).
-			WithArgs(int64(7)).
-			WillReturnResult(sqlmock.NewResult(0, 1))
-		mock.ExpectExec(`UPDATE hosting\.card SET is_current=true WHERE card_id=\$1`).
-			WithArgs(int64(12)).
-			WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 
 		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
@@ -84,7 +75,7 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 			EffectiveAt:  eff,
 			EvidenceRef:  "  order:2  ",
 			PlanCode:     "",
-			SetCurrent:   true,
+			SetCurrent:   false,
 			ActorAdminID: 99,
 		})
 		require.NoError(t, err)
@@ -97,7 +88,88 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		require.NotNil(t, card.ExpiresAt)
 		require.True(t, card.ExpiresAt.Equal(wantExpUTC))
 		require.Equal(t, "order:2", card.EvidenceRef)
+		require.False(t, card.IsCurrent)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("active card with set_current marks card current inside tx", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		userRepo := &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}}
+		svc := &adminServiceImpl{
+			userRepo:       userRepo,
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+
+		eff := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
+		wantExpUTC := hosting.BeijingCalendarMonthExpiry(eff)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WithArgs(int64(7), 1).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`INSERT INTO hosting\.card`).
+			WithArgs(int64(7), 1, "default", eff, &wantExpUTC, "order:active").
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(13)))
+		mock.ExpectQuery(`SELECT user_id FROM hosting\.card WHERE card_id=\$1`).
+			WithArgs(int64(13)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(int64(7)))
+		mock.ExpectExec(`UPDATE hosting\.card SET is_current=false WHERE user_id=\$1`).
+			WithArgs(int64(7)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`UPDATE hosting\.card SET is_current=true WHERE card_id=\$1`).
+			WithArgs(int64(13)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectCommit()
+
+		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:      7,
+			EffectiveAt: eff,
+			EvidenceRef: "order:active",
+			SetCurrent:  true,
+		})
+		require.NoError(t, err)
 		require.True(t, card.IsCurrent)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rejects set_current on future or expired card before touching DB", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
+		now := time.Now().UTC()
+
+		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:      7,
+			EffectiveAt: now.Add(24 * time.Hour),
+			EvidenceRef: "order:future",
+			SetCurrent:  true,
+		})
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_CARD_NOT_CURRENT_ELIGIBLE", infraerrors.Reason(err))
+
+		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:      7,
+			EffectiveAt: now.Add(-60 * 24 * time.Hour),
+			EvidenceRef: "order:expired",
+			SetCurrent:  true,
+		})
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_CARD_NOT_CURRENT_ELIGIBLE", infraerrors.Reason(err))
+
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -206,7 +278,39 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 	nativeAt := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	assignedAt := time.Date(2026, 12, 10, 12, 5, 0, 0, time.UTC)
 
-	t.Run("promotes pending attribution to assigned inside card term", func(t *testing.T) {
+	policyBlob, err := json.Marshal([]hosting.PolicyVersion{{
+		PolicyID:      1,
+		PlanCode:      "default",
+		Capacity5hUSD: 30,
+		Capacity7dUSD: 200,
+		EffectiveAt:   eff,
+		PublishedAt:   eff,
+		PublishedBy:   "admin",
+		EvidenceRef:   "policy:default:v1",
+	}})
+	require.NoError(t, err)
+	policyJSON := string(policyBlob)
+
+	expectOpenWindow := func(mock sqlmock.Sqlmock, kind hosting.WindowKind, start time.Time, period time.Duration, capUSD float64, evidence string, windowID int64) {
+		end := start.Add(period)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), string(kind), start).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM hosting\.card_window`).
+			WithArgs(int64(12), string(kind), end, start).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+			WithArgs("hosting_quota_policy_v1").
+			WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(policyJSON))
+		mock.ExpectQuery(`SELECT NOT EXISTS`).
+			WithArgs(int64(12), int64(7), start, sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"complete"}).AddRow(true))
+		mock.ExpectQuery(`INSERT INTO hosting\.card_window`).
+			WithArgs(int64(12), string(kind), start, end, capUSD, evidence).
+			WillReturnRows(sqlmock.NewRows([]string{"window_id"}).AddRow(windowID))
+	}
+
+	t.Run("promotes pending attribution to assigned and opens covering 5h/7d windows", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer db.Close()
@@ -221,13 +325,23 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 			WithArgs(int64(500)).
 			WillReturnRows(sqlmock.NewRows([]string{"status", "card_id", "pending_reason", "evidence_ref", "assigned_at", "usage_at"}).
 				AddRow("pending", nil, "missing_frozen_admission", "settled_usage:500", nil, nil))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR SHARE`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR NO KEY UPDATE`).
 			WithArgs(int64(12)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
 				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true))
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt.Add(hosting.Period5h), nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", nativeAt.Add(hosting.Period7d), nativeAt).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`UPDATE hosting\.usage_attribution`).
 			WithArgs(int64(500), int64(12), "audit:resolve:500", nativeAt).
 			WillReturnRows(sqlmock.NewRows([]string{"assigned_at"}).AddRow(assignedAt))
+		expectOpenWindow(mock, hosting.Window5h, nativeAt, hosting.Period5h, 30, "audit:resolve:500", 701)
+		expectOpenWindow(mock, hosting.Window7d, nativeAt, hosting.Period7d, 200, "audit:resolve:500", 702)
 		mock.ExpectCommit()
 
 		res, err := svc.ResolveHostingPendingAttribution(context.Background(), ResolveHostingAttributionInput{
@@ -246,7 +360,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("uses admitted_at from matching hosting_record_v1 intent across expiry", func(t *testing.T) {
+	t.Run("uses admitted_at from matching hosting_record_v1 intent across expiry and opens covering windows", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer db.Close()
@@ -264,13 +378,23 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 			WithArgs(int64(501)).
 			WillReturnRows(sqlmock.NewRows([]string{"status", "card_id", "pending_reason", "evidence_ref", "assigned_at", "usage_at"}).
 				AddRow("pending", nil, "recording_intent_v1", intentEvidence, nil, nil))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR SHARE`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR NO KEY UPDATE`).
 			WithArgs(int64(12)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
 				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", false))
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", admittedAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", admittedAt.Add(hosting.Period5h), admittedAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", admittedAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", admittedAt.Add(hosting.Period7d), admittedAt).WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`UPDATE hosting\.usage_attribution`).
 			WithArgs(int64(501), int64(12), "audit:resolve:501", admittedAt).
 			WillReturnRows(sqlmock.NewRows([]string{"assigned_at"}).AddRow(assignedAt))
+		expectOpenWindow(mock, hosting.Window5h, admittedAt, hosting.Period5h, 30, "audit:resolve:501", 703)
+		expectOpenWindow(mock, hosting.Window7d, admittedAt, hosting.Period7d, 200, "audit:resolve:501", 704)
 		mock.ExpectCommit()
 
 		res, err := svc.ResolveHostingPendingAttribution(context.Background(), ResolveHostingAttributionInput{
@@ -280,6 +404,95 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.True(t, res.UsageAt.Equal(admittedAt))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rolls back and returns 409 when policy missing prevents covering windows", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT user_id, created_at FROM public\.usage_logs WHERE id = \$1 FOR NO KEY UPDATE`).
+			WithArgs(int64(503)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "created_at"}).AddRow(int64(7), nativeAt))
+		mock.ExpectQuery(`SELECT status, card_id, pending_reason, evidence_ref, assigned_at, usage_at FROM hosting\.usage_attribution WHERE usage_log_id = \$1 FOR UPDATE`).
+			WithArgs(int64(503)).
+			WillReturnRows(sqlmock.NewRows([]string{"status", "card_id", "pending_reason", "evidence_ref", "assigned_at", "usage_at"}).
+				AddRow("pending", nil, "missing_frozen_admission", "settled_usage:503", nil, nil))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR NO KEY UPDATE`).
+			WithArgs(int64(12)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
+				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true))
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt.Add(hosting.Period5h), nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "7d", nativeAt.Add(hosting.Period7d), nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`UPDATE hosting\.usage_attribution`).
+			WithArgs(int64(503), int64(12), "audit:resolve:503", nativeAt).
+			WillReturnRows(sqlmock.NewRows([]string{"assigned_at"}).AddRow(assignedAt))
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt.Add(hosting.Period5h), nativeAt).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+			WithArgs("hosting_quota_policy_v1").
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		_, err = svc.ResolveHostingPendingAttribution(context.Background(), ResolveHostingAttributionInput{
+			UsageLogID:  503,
+			CardID:      12,
+			EvidenceRef: "audit:resolve:503",
+		})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_WINDOW_COVERAGE_FAILED", infraerrors.Reason(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rolls back and returns 409 when unresolvable window overlap prevents alignment", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT user_id, created_at FROM public\.usage_logs WHERE id = \$1 FOR NO KEY UPDATE`).
+			WithArgs(int64(504)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "created_at"}).AddRow(int64(7), nativeAt))
+		mock.ExpectQuery(`SELECT status, card_id, pending_reason, evidence_ref, assigned_at, usage_at FROM hosting\.usage_attribution WHERE usage_log_id = \$1 FOR UPDATE`).
+			WithArgs(int64(504)).
+			WillReturnRows(sqlmock.NewRows([]string{"status", "card_id", "pending_reason", "evidence_ref", "assigned_at", "usage_at"}).
+				AddRow("pending", nil, "missing_frozen_admission", "settled_usage:504", nil, nil))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE card_id = \$1 FOR NO KEY UPDATE`).
+			WithArgs(int64(12)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
+				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true))
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt).WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT window_id, card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref FROM hosting\.card_window`).
+			WithArgs(int64(12), "5h", nativeAt.Add(hosting.Period5h), nativeAt).
+			WillReturnRows(sqlmock.NewRows([]string{"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref"}).
+				AddRow(int64(900), int64(12), "5h", nativeAt.Add(time.Hour), nativeAt.Add(6*time.Hour), 30.0, "unverified", "bad"))
+		mock.ExpectRollback()
+
+		_, err = svc.ResolveHostingPendingAttribution(context.Background(), ResolveHostingAttributionInput{
+			UsageLogID:  504,
+			CardID:      12,
+			EvidenceRef: "audit:resolve:504",
+		})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_WINDOW_COVERAGE_FAILED", infraerrors.Reason(err))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
@@ -418,6 +631,9 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 			WithArgs(int64(200)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "status", "subscription_type"}).
 				AddRow(int64(200), PlatformAnthropic, StatusActive, SubscriptionTypeSubscription))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(200)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*WHERE.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(200)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)).AddRow(int64(15)))
@@ -478,6 +694,32 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("rejects group referenced as fallback target without mutating DB", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		cacheSpy := &hostingCacheInvalidatorSpy{}
+		svc := &adminServiceImpl{authCacheInvalidator: cacheSpy, hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT id, platform, status, subscription_type FROM groups WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
+			WithArgs(int64(205)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "status", "subscription_type"}).
+				AddRow(int64(205), PlatformAnthropic, StatusActive, SubscriptionTypeSubscription))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(205)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectRollback()
+
+		_, err = svc.ConvertGroupToHosting(context.Background(), 205, ConvertGroupToHostingInput{UserID: 7})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "GROUP_REFERENCED_AS_FALLBACK", infraerrors.Reason(err))
+		require.Empty(t, cacheSpy.groupIDs)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("rejects user without valid hosting card without mutating DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -491,6 +733,9 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 			WithArgs(int64(202)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "status", "subscription_type"}).
 				AddRow(int64(202), PlatformAnthropic, StatusActive, SubscriptionTypeSubscription))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(202)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(202)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
@@ -521,6 +766,9 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 			WithArgs(int64(203)).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "platform", "status", "subscription_type"}).
 				AddRow(int64(203), PlatformAnthropic, StatusActive, SubscriptionTypeSubscription))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM groups\s+WHERE deleted_at IS NULL\s+AND id <> \$1\s+AND \(fallback_group_id = \$1 OR fallback_group_id_on_invalid_request = \$1\)\s*\)`).
+			WithArgs(int64(203)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(203)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))

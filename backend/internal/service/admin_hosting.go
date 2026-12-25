@@ -109,6 +109,14 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 
 	effectiveAt := input.EffectiveAt.UTC().Truncate(time.Microsecond)
 	expiresAt := hosting.BeijingCalendarMonthExpiry(effectiveAt)
+	if input.SetCurrent {
+		if err := hosting.ValidateCardInterval(hosting.Card{
+			EffectiveAt: effectiveAt,
+			ExpiresAt:   &expiresAt,
+		}, time.Now().UTC()); err != nil {
+			return nil, infraerrors.BadRequest("HOSTING_CARD_NOT_CURRENT_ELIGIBLE", "cannot set future or expired card as current")
+		}
+	}
 
 	var (
 		created hosting.Card
@@ -375,7 +383,7 @@ func (s *adminServiceImpl) ResolveHostingPendingAttribution(ctx context.Context,
 		expires  sql.NullTime
 	)
 	if err := tx.QueryRowContext(ctx,
-		`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting.card WHERE card_id = $1 FOR SHARE`,
+		`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting.card WHERE card_id = $1 FOR NO KEY UPDATE`,
 		input.CardID,
 	).Scan(&card.CardID, &card.UserID, &card.Ordinal, &planCode, &card.EffectiveAt, &expires, &card.EvidenceRef, &card.IsCurrent); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -409,6 +417,15 @@ func (s *adminServiceImpl) ResolveHostingPendingAttribution(ctx context.Context,
 		return nil, infraerrors.BadRequest("HOSTING_ATTRIBUTION_GUARD_FAILED", "usage does not belong to card user or card validity interval")
 	}
 
+	rt := hosting.NewRuntime(tx)
+	effectiveUsageAt, alignReason, err := rt.AlignDemandDrivenUsageAt(ctx, card, effectiveUsageAt)
+	if err != nil {
+		return nil, fmt.Errorf("align hosting attribution windows: %w", err)
+	}
+	if alignReason != "" {
+		return nil, infraerrors.Conflict("HOSTING_WINDOW_COVERAGE_FAILED", "cannot align attribution to verified hosting windows: "+alignReason)
+	}
+
 	var assignedAt time.Time
 	if err := tx.QueryRowContext(ctx, `UPDATE hosting.usage_attribution
 		SET status = 'assigned',
@@ -425,6 +442,14 @@ func (s *adminServiceImpl) ResolveHostingPendingAttribution(ctx context.Context,
 			return nil, infraerrors.Conflict("HOSTING_ATTRIBUTION_NOT_PENDING", "hosting attribution is no longer pending")
 		}
 		return nil, fmt.Errorf("update hosting attribution: %w", err)
+	}
+
+	winPending, err := rt.EnsureDemandDrivenWindows(ctx, card, effectiveUsageAt, evidenceRef)
+	if err != nil {
+		return nil, fmt.Errorf("ensure hosting covering windows: %w", err)
+	}
+	if winPending != "" {
+		return nil, infraerrors.Conflict("HOSTING_WINDOW_COVERAGE_FAILED", "cannot verify covering hosting windows: "+winPending)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -491,6 +516,19 @@ func (s *adminServiceImpl) ConvertGroupToHosting(ctx context.Context, groupID in
 	}
 	if subscriptionType != SubscriptionTypeSubscription {
 		return nil, infraerrors.BadRequest("GROUP_NOT_SUBSCRIPTION", "only subscription groups can be converted to hosting")
+	}
+
+	var hasFallbackRef bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM groups
+		WHERE deleted_at IS NULL
+		  AND id <> $1
+		  AND (fallback_group_id = $1 OR fallback_group_id_on_invalid_request = $1)
+	)`, groupID).Scan(&hasFallbackRef); err != nil {
+		return nil, fmt.Errorf("check fallback references to group: %w", err)
+	}
+	if hasFallbackRef {
+		return nil, infraerrors.Conflict("GROUP_REFERENCED_AS_FALLBACK", "group is referenced as a fallback target by another group")
 	}
 
 	// 2. Lock target user and any existing allowed users ordered by id ASC.

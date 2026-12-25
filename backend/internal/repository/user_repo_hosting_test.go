@@ -10,6 +10,7 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 	"github.com/stretchr/testify/require"
 )
 
@@ -134,4 +135,64 @@ func TestAddGroupToAllowedGroups_NonHostingOrInactive_GrantsInsideLockedTx(t *te
 			require.NoError(t, mock.ExpectationsWereMet())
 		})
 	}
+}
+
+func TestSyncUserAllowedGroups_LocksGroupsBeforeUserAndRejectsMultipleActiveHosting(t *testing.T) {
+	const expectGroupsLockSQL = `SELECT subscription_type, status FROM groups WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR SHARE`
+
+	t.Run("rejects two active hosting groups after locking groups then user", func(t *testing.T) {
+		repo, client, mock := newUserRepoSQLMock(t)
+
+		mock.ExpectBegin()
+		tx, err := client.Tx(context.Background())
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(context.Background(), tx)
+
+		// Lock order must be groups (ORDER BY id FOR SHARE) -> users (FOR UPDATE).
+		mock.ExpectQuery(regexp.QuoteMeta(expectGroupsLockSQL)).
+			WithArgs(pq.Array([]int64{101, 102})).
+			WillReturnRows(sqlmock.NewRows([]string{"subscription_type", "status"}).
+				AddRow(service.SubscriptionTypeHosting, service.StatusActive).
+				AddRow(service.SubscriptionTypeHosting, service.StatusActive))
+		mock.ExpectQuery(regexp.QuoteMeta(expectUserLockSQL)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+
+		err = repo.syncUserAllowedGroupsWithClient(txCtx, tx.Client(), 7, []int64{102, 101, 101})
+		require.ErrorIs(t, err, service.ErrUserHostingGroupLimitExceeded)
+
+		mock.ExpectRollback()
+		require.NoError(t, tx.Rollback())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("allows single active hosting plus disabled hosting and syncs rows", func(t *testing.T) {
+		repo, client, mock := newUserRepoSQLMock(t)
+
+		mock.ExpectBegin()
+		tx, err := client.Tx(context.Background())
+		require.NoError(t, err)
+		txCtx := dbent.NewTxContext(context.Background(), tx)
+
+		mock.ExpectQuery(regexp.QuoteMeta(expectGroupsLockSQL)).
+			WithArgs(pq.Array([]int64{101, 103})).
+			WillReturnRows(sqlmock.NewRows([]string{"subscription_type", "status"}).
+				AddRow(service.SubscriptionTypeHosting, service.StatusActive).
+				AddRow(service.SubscriptionTypeHosting, service.StatusDisabled))
+		mock.ExpectQuery(regexp.QuoteMeta(expectUserLockSQL)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`SELECT "user_allowed_groups"\."user_id", "user_allowed_groups"\."group_id", "user_allowed_groups"\."created_at" FROM "user_allowed_groups"`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"user_id", "group_id", "created_at"}))
+		mock.ExpectExec(`(?s)INSERT INTO "user_allowed_groups".*ON CONFLICT \("user_id", "group_id"\) DO NOTHING`).
+			WillReturnResult(sqlmock.NewResult(0, 2))
+
+		err = repo.syncUserAllowedGroupsWithClient(txCtx, tx.Client(), 7, []int64{103, 101})
+		require.NoError(t, err)
+
+		mock.ExpectCommit()
+		require.NoError(t, tx.Commit())
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

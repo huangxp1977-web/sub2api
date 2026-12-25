@@ -341,13 +341,22 @@ func (r *userRepository) Update(ctx context.Context, userIn *service.User, field
 	if fields.LastActiveAt && userIn.LastActiveAt != nil {
 		updateOp = updateOp.SetLastActiveAt(*userIn.LastActiveAt)
 	}
+	if fields.AllowedGroups && len(userIn.AllowedGroups) > 0 {
+		// Lock groups (ORDER BY id FOR SHARE) -> users (FOR UPDATE) before
+		// UPDATE users acquires a row lock, preserving lock order with
+		// AddGroupToAllowedGroups and ConvertGroupToHosting.
+		if err := enforceSingleActiveHostingGroupForSlice(txCtx, txClient, userIn.ID, userIn.AllowedGroups); err != nil {
+			return err
+		}
+	}
+
 	updated, err := updateOp.Save(txCtx)
 	if err != nil {
 		return translatePersistenceError(err, service.ErrUserNotFound, service.ErrEmailExists)
 	}
 
 	if fields.AllowedGroups {
-		if err := r.syncUserAllowedGroupsWithClient(txCtx, txClient, updated.ID, userIn.AllowedGroups); err != nil {
+		if err := syncUserAllowedGroupsRowsWithClient(txCtx, txClient, updated.ID, userIn.AllowedGroups); err != nil {
 			return err
 		}
 	}
@@ -1554,9 +1563,87 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 	return out, nil
 }
 
+// enforceSingleActiveHostingGroupForSlice locks candidate groups in ascending id
+// order (FOR SHARE) and then locks the target user row (FOR UPDATE), preserving
+// the exact groups -> users lock order used by AddGroupToAllowedGroups and
+// ConvertGroupToHosting so concurrent subscription -> hosting conversions cannot
+// race past the single-active-hosting-group invariant or deadlock.
+func enforceSingleActiveHostingGroupForSlice(ctx context.Context, exec sqlQueryer, userID int64, groupIDs []int64) error {
+	if exec == nil {
+		return nil
+	}
+	seen := make(map[int64]struct{}, len(groupIDs))
+	candidateIDs := make([]int64, 0, len(groupIDs))
+	for _, id := range groupIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		candidateIDs = append(candidateIDs, id)
+	}
+	if len(candidateIDs) == 0 {
+		return nil
+	}
+	sort.Slice(candidateIDs, func(i, j int) bool { return candidateIDs[i] < candidateIDs[j] })
+
+	rows, err := exec.QueryContext(
+		ctx,
+		`SELECT subscription_type, status FROM groups WHERE id = ANY($1) AND deleted_at IS NULL ORDER BY id FOR SHARE`,
+		pq.Array(candidateIDs),
+	)
+	if err != nil {
+		return err
+	}
+	activeHostingCount := 0
+	for rows.Next() {
+		var subscriptionType, status string
+		if scanErr := rows.Scan(&subscriptionType, &status); scanErr != nil {
+			_ = rows.Close()
+			return scanErr
+		}
+		if subscriptionType == service.SubscriptionTypeHosting && status == service.StatusActive {
+			activeHostingCount++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	var lockedUserID int64
+	if lockErr := scanSingleRow(
+		ctx,
+		exec,
+		`SELECT id FROM users WHERE id = $1 FOR UPDATE`,
+		[]any{userID},
+		&lockedUserID,
+	); lockErr != nil && !errors.Is(lockErr, sql.ErrNoRows) {
+		return lockErr
+	}
+
+	if activeHostingCount > 1 {
+		return service.ErrUserHostingGroupLimitExceeded
+	}
+	return nil
+}
+
 // syncUserAllowedGroupsWithClient 在 ent client/事务内同步用户允许分组：
 // 仅操作 user_allowed_groups 联接表，legacy users.allowed_groups 列已弃用。
 func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, client *dbent.Client, userID int64, groupIDs []int64) error {
+	if client == nil {
+		return nil
+	}
+	if err := enforceSingleActiveHostingGroupForSlice(ctx, client, userID, groupIDs); err != nil {
+		return err
+	}
+	return syncUserAllowedGroupsRowsWithClient(ctx, client, userID, groupIDs)
+}
+
+func syncUserAllowedGroupsRowsWithClient(ctx context.Context, client *dbent.Client, userID int64, groupIDs []int64) error {
 	if client == nil {
 		return nil
 	}

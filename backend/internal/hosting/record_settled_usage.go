@@ -261,6 +261,33 @@ func resolveDemandDrivenUsageAt(ctx context.Context, rt *Runtime, card Card, ini
 	}
 }
 
+// AlignDemandDrivenUsageAt runs under the caller's hosting.card FOR NO KEY UPDATE
+// lock and returns the demand-driven effective usage_at timestamp aligned to
+// any verified overlapping window. A non-empty pendingReason means alignment
+// failed closed and the caller must roll back without assigning the row.
+func (r *Runtime) AlignDemandDrivenUsageAt(ctx context.Context, card Card, initialUsageAt time.Time) (time.Time, string, error) {
+	return resolveDemandDrivenUsageAt(ctx, r, card, initialUsageAt)
+}
+
+// EnsureDemandDrivenWindows verifies or opens covering verified 5h/7d windows
+// for usageAt inside the caller's transaction holding the hosting.card
+// FOR NO KEY UPDATE lock. The caller must have already persisted the assigned
+// attribution row in the same transaction so coverage checks do not self-block
+// on that pending row. A non-empty pendingReason means the caller must roll
+// back so no orphaned assigned row is committed outside windows.
+func (r *Runtime) EnsureDemandDrivenWindows(ctx context.Context, card Card, usageAt time.Time, evidence string) (string, error) {
+	for _, kind := range []WindowKind{Window5h, Window7d} {
+		w, err := recordDemandDrivenWindow(ctx, r, card, kind, usageAt, evidence)
+		if err != nil {
+			return "", err
+		}
+		if w.PendingReason != "" {
+			return string(kind) + ":" + w.PendingReason, nil
+		}
+	}
+	return "", nil
+}
+
 func recordDemandDrivenWindow(ctx context.Context, rt *Runtime, card Card, kind WindowKind, at time.Time, evidence string) (SettledUsageWindow, error) {
 	existing, err := rt.WindowAtTime(ctx, card.CardID, kind, at)
 	if err == nil {
