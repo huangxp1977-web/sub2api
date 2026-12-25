@@ -10,10 +10,16 @@ import (
 )
 
 // RequestWindowScope is an authenticated hosting scope, not a Key identity.
+// Pure hosting requests set SubscriptionID to nil; legacy subscription-scoped
+// callers may supply a positive SubscriptionID.
 type RequestWindowScope struct {
 	UserID         int64
-	SubscriptionID int64
+	SubscriptionID *int64
 	GroupID        int64
+}
+
+func (s RequestWindowScope) valid() bool {
+	return s.UserID > 0 && s.GroupID > 0 && (s.SubscriptionID == nil || *s.SubscriptionID > 0)
 }
 
 type RequestWindowStatus string
@@ -46,7 +52,7 @@ type RequestWindowDecision struct {
 // or subscriptions. Ready means both balances are positive in this snapshot;
 // it is neither a reservation nor an operational release to dispatch.
 func (r *Runtime) PreviewRequestWindows(ctx context.Context, scope RequestWindowScope, cardID int64, observedAt time.Time) (RequestWindowDecision, error) {
-	if ctx == nil || scope.UserID <= 0 || scope.SubscriptionID <= 0 || scope.GroupID <= 0 || cardID <= 0 || observedAt.IsZero() {
+	if ctx == nil || !scope.valid() || cardID <= 0 || observedAt.IsZero() {
 		return RequestWindowDecision{}, fmt.Errorf("%w: invalid request window preview input", ErrInvalidEvent)
 	}
 	if r == nil {
@@ -206,8 +212,8 @@ func (r *Runtime) scopedRequestWindowState(ctx context.Context, scope RequestWin
 	// Compare amounts as PostgreSQL numerics before scanning the display values
 	// into floats, so a small positive remainder cannot be rounded into zero.
 	err := queryRow(ctx, r.qu, `WITH usage AS (
-		SELECT COALESCE(SUM(w.amount) FILTER (WHERE w.card_id=$1::bigint AND w.assigned AND w.subscription_id=$5::bigint AND w.group_id=$6::bigint), 0) AS used,
-		       COALESCE(bool_and(w.subscription_id IS NOT NULL AND w.group_id IS NOT NULL
+		SELECT COALESCE(SUM(w.amount) FILTER (WHERE w.card_id=$1::bigint AND w.assigned AND w.subscription_id IS NOT DISTINCT FROM $5::bigint AND w.group_id=$6::bigint), 0) AS used,
+		       COALESCE(bool_and(($5::bigint IS NULL OR w.subscription_id IS NOT NULL) AND w.group_id IS NOT NULL
 		                         AND w.expires_at IS NOT NULL AND w.assigned
 		                         AND (w.card_id<>$1::bigint OR w.amount IS NOT NULL)), true) AS complete
 		FROM (`+windowUsageRows("actual_cost", true, false)+`) AS w

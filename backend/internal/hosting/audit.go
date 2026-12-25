@@ -110,6 +110,7 @@ type auditAttributionRow struct {
 	PendingReason  sql.NullString
 	EvidenceRef    sql.NullString
 	AssignedAt     sql.NullTime
+	UsageAt        sql.NullTime
 	LogID          sql.NullInt64
 	UsageUserID    sql.NullInt64
 	UsageCreatedAt sql.NullTime
@@ -154,15 +155,16 @@ func validLateSettledEvidence(usageLogID int64, card Card, usageCreatedAt time.T
 
 // AuditHostingData performs a strictly read-only inspection (SELECT only) of
 // hosting.card, hosting.card_window, and hosting.usage_attribution against
-// public.usage_logs using the Phase 1 schema (without usage_at).
+// public.usage_logs (reading optional a.usage_at when present).
 //
 // Callers wanting a single cross-table snapshot should execute this inside
 // BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY.
 //
-// Assigned rows with u.created_at >= card.ExpiresAt carrying a strictly valid
-// hosting_record_v1/<usage_log_id>/<card_id>/<admitted_at> late-settlement
-// proof (matching repo.go's assignedUsageTime) are treated as valid, counted
-// in LateSettledCount, and included in CardSummary.AssignedCount/ActualCostSum.
+// Assigned rows whose usage_at falls inside the card interval, or whose
+// usage_at is NULL with u.created_at >= card.ExpiresAt carrying a strictly
+// valid hosting_record_v1/<usage_log_id>/<card_id>/<admitted_at> proof, are
+// treated as valid, counted in LateSettledCount, and included in
+// CardSummary.AssignedCount/ActualCostSum.
 func (r *Runtime) AuditHostingData(ctx context.Context, now time.Time) (*AuditReport, error) {
 	if r == nil || isNilQuerier(r.qu) {
 		return nil, fmt.Errorf("hosting audit: nil runtime or querier")
@@ -394,9 +396,19 @@ func (r *Runtime) AuditHostingData(ctx context.Context, now time.Time) (*AuditRe
 				report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "user_mismatch", &card.UserID))
 				rowInvalid = true
 			}
-			outsideTerm := a.UsageCreatedAt.Time.Before(card.EffectiveAt) || (card.ExpiresAt != nil && !a.UsageCreatedAt.Time.Before(*card.ExpiresAt))
+			outsideTerm := func(ts time.Time) bool {
+				return ts.Before(card.EffectiveAt) || (card.ExpiresAt != nil && !ts.Before(*card.ExpiresAt))
+			}
+			outsideCreated := outsideTerm(a.UsageCreatedAt.Time)
 			lateSettled := false
-			if outsideTerm {
+			if a.UsageAt.Valid {
+				if outsideTerm(a.UsageAt.Time) {
+					report.AttributionIssues = append(report.AttributionIssues, newAttributionIssue(a, "usage_outside_card_term", &card.UserID))
+					rowInvalid = true
+				} else if outsideCreated {
+					lateSettled = true
+				}
+			} else if outsideCreated {
 				if a.EvidenceRef.Valid && validLateSettledEvidence(a.UsageLogID, card, a.UsageCreatedAt.Time, a.EvidenceRef.String) {
 					lateSettled = true
 				} else {
@@ -525,7 +537,7 @@ func (r *Runtime) loadAuditWindows(ctx context.Context) ([]CardWindow, error) {
 func (r *Runtime) loadAuditAttributions(ctx context.Context) ([]auditAttributionRow, error) {
 	rows, err := r.qu.QueryContext(ctx, `SELECT
 			a.usage_log_id, a.status, a.card_id, a.pending_reason, a.evidence_ref, a.assigned_at,
-			u.id, u.user_id, u.created_at, u.actual_cost
+			u.id, u.user_id, u.created_at, u.actual_cost, a.usage_at
 		FROM hosting.usage_attribution a
 		LEFT JOIN public.usage_logs u ON u.id = a.usage_log_id
 		ORDER BY a.usage_log_id`)
@@ -538,7 +550,7 @@ func (r *Runtime) loadAuditAttributions(ctx context.Context) ([]auditAttribution
 		var a auditAttributionRow
 		if err := rows.Scan(
 			&a.UsageLogID, &a.Status, &a.CardID, &a.PendingReason, &a.EvidenceRef, &a.AssignedAt,
-			&a.LogID, &a.UsageUserID, &a.UsageCreatedAt, &a.ActualCost,
+			&a.LogID, &a.UsageUserID, &a.UsageCreatedAt, &a.ActualCost, &a.UsageAt,
 		); err != nil {
 			return nil, err
 		}

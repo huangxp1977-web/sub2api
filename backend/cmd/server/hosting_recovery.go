@@ -84,7 +84,10 @@ func hostingRecoveryScopeAllowed(raw string, scope hosting.RequestWindowScope) b
 	if len(raw) == 0 || len(raw) > maxScopes*3*(maxHostingIDBytes+1)-1 || strings.Count(raw, ",") >= maxScopes {
 		return false
 	}
-	want := [3]int64{scope.UserID, scope.SubscriptionID, scope.GroupID}
+	if scope.SubscriptionID == nil || *scope.SubscriptionID <= 0 {
+		return false
+	}
+	want := [3]int64{scope.UserID, *scope.SubscriptionID, scope.GroupID}
 	seen := make(map[[3]int64]bool)
 	for _, entry := range strings.Split(raw, ",") {
 		parts := strings.SplitN(entry, ":", 4)
@@ -148,7 +151,8 @@ func runHostingRecovery(args []string) int {
 		fmt.Fprintln(os.Stderr, "hosting recovery: invalid or missing IDs")
 		return 2
 	}
-	scope := hosting.RequestWindowScope{UserID: userID, SubscriptionID: subscriptionID, GroupID: groupID}
+	subID := subscriptionID
+	scope := hosting.RequestWindowScope{UserID: userID, SubscriptionID: &subID, GroupID: groupID}
 	if strings.TrimSpace(dsn) == "" {
 		fmt.Fprintln(os.Stderr, "hosting recovery: --hosting-dsn required")
 		return 2

@@ -307,42 +307,68 @@ func recordEvidenceJoin(evidence string) string {
 		CROSS JOIN LATERAL (SELECT ` + recordEvidenceTimestamp + ` AS admitted_at) record_time`
 }
 
-func assignedUsageTime(evidence string) string {
-	return `CASE WHEN c.card_id IS NOT NULL AND u.created_at>=c.effective_at THEN
-		CASE WHEN c.expires_at IS NULL OR u.created_at<c.expires_at THEN u.created_at::timestamptz
-		WHEN u.id>0 AND c.card_id>0 AND u.subscription_id>0 AND u.group_id>0
-			AND isfinite(u.created_at) AND isfinite(c.effective_at) AND isfinite(c.expires_at)
-			AND left(` + evidence + `, length('hosting_record_v1/' || u.id || '/' || c.card_id || '/')) COLLATE "C"
-				= 'hosting_record_v1/' || u.id || '/' || c.card_id || '/'
-			AND record_time.admitted_at>=c.effective_at AND record_time.admitted_at<c.expires_at
-		THEN record_time.admitted_at END END`
+func assignedUsageTime(evidence, usageAtExpr string) string {
+	return `CASE WHEN c.card_id IS NOT NULL THEN
+		CASE
+			WHEN ` + usageAtExpr + ` IS NOT NULL
+				AND isfinite(` + usageAtExpr + `)
+				AND ` + usageAtExpr + `>=c.effective_at
+				AND (c.expires_at IS NULL OR ` + usageAtExpr + `<c.expires_at)
+			THEN ` + usageAtExpr + `::timestamptz
+			WHEN ` + usageAtExpr + ` IS NULL
+				AND u.created_at>=c.effective_at
+				AND (c.expires_at IS NULL OR u.created_at<c.expires_at)
+			THEN u.created_at::timestamptz
+			WHEN ` + usageAtExpr + ` IS NULL
+				AND u.id>0 AND c.card_id>0 AND u.group_id>0
+				AND isfinite(u.created_at) AND isfinite(c.effective_at) AND isfinite(c.expires_at)
+				AND u.created_at>=c.effective_at
+				AND left(` + evidence + `, length('hosting_record_v1/' || u.id || '/' || c.card_id || '/')) COLLATE "C"
+					= 'hosting_record_v1/' || u.id || '/' || c.card_id || '/'
+				AND record_time.admitted_at>=c.effective_at AND record_time.admitted_at<c.expires_at
+			THEN record_time.admitted_at
+		END
+	END`
 }
 
 // NULL usage_at cannot prove spend and remains visible at native time.
 var assignedUsageJoin = `
 	LEFT JOIN hosting.usage_attribution a ON a.usage_log_id=u.id AND a.status='assigned'
 	LEFT JOIN hosting.card c ON c.card_id=a.card_id AND c.user_id=u.user_id` + recordEvidenceJoin("a.evidence_ref") +
-	` CROSS JOIN LATERAL (SELECT ` + assignedUsageTime("a.evidence_ref") + ` AS usage_at) t`
+	` CROSS JOIN LATERAL (SELECT ` + assignedUsageTime("a.evidence_ref", "a.usage_at") + ` AS usage_at) t`
 
 // windowUsageRows binds card, owner, start and end at $1..$4; scoped reads
-// also bind subscription and group at $5..$6. The spend-only caller derives
-// the owner from the card in the same statement. amountField is allowlisted
-// by the callers; only static SQL fragments vary by read mode.
+// also bind nullable subscription and group at $5..$6. The spend-only caller
+// derives the owner from the card in the same statement. amountField is
+// allowlisted by the callers; only static SQL fragments vary by read mode.
+// Native scans include only hosting-scoped rows (billing_type=2 or rows already
+// referenced by hosting.usage_attribution) so multi-group users cannot self-lock
+// on standard or subscription traffic.
 func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 	ownerScope := `u.user_id=$2::bigint`
 	if scoped {
-		ownerScope += ` AND (u.subscription_id=$5::bigint OR u.subscription_id IS NULL)
+		ownerScope += ` AND (($5::bigint IS NULL AND u.subscription_id IS NULL)
+			OR ($5::bigint IS NOT NULL AND (u.subscription_id=$5::bigint OR u.subscription_id IS NULL)))
 			AND (u.group_id=$6::bigint OR u.group_id IS NULL)`
 	}
+	const hostingScopeFilter = ` AND (u.billing_type = 2 OR a.usage_log_id IS NOT NULL OR EXISTS (SELECT 1 FROM hosting.usage_attribution ua WHERE ua.usage_log_id = u.id))`
 	const evidenceRange = `left(a.evidence_ref, 18) COLLATE "C" = 'hosting_record_v1/'
 			AND record_time.admitted_at>=$3::timestamptz
 			AND record_time.admitted_at<$4::timestamptz`
+	const usageAtRange = `a.usage_at IS NOT NULL
+			AND a.usage_at>=$3::timestamptz
+			AND a.usage_at<$4::timestamptz`
 	var lateEvidence, nativeCard string
 	if assignedOnly {
 		ownerScope = `u.user_id=COALESCE($2::bigint, (SELECT user_id FROM hosting.card WHERE card_id=$1::bigint))`
 		nativeCard = ` AND a.card_id=$1::bigint`
-		lateEvidence = `SELECT a.usage_log_id, a.card_id, a.evidence_ref, true AS assigned
-			FROM hosting.usage_attribution a` + recordEvidenceJoin("a.evidence_ref") + ` WHERE a.status='assigned' AND ` + evidenceRange + nativeCard
+		lateEvidence = `SELECT a.usage_log_id, a.card_id, a.evidence_ref, a.usage_at, true AS assigned
+			FROM hosting.usage_attribution a` + recordEvidenceJoin("a.evidence_ref") + `
+			WHERE a.status='assigned' AND a.usage_at IS NULL AND ` + evidenceRange + nativeCard + `
+		UNION ALL
+		SELECT a.usage_log_id, a.card_id, a.evidence_ref, a.usage_at, true AS assigned
+			FROM hosting.usage_attribution a
+			WHERE a.status='assigned' AND ` + usageAtRange + nativeCard
 	} else {
 		// Every owned card can prove coverage, but a pending checkpoint proves no spend.
 		// Keep each lateral probe keyed by the owner card rather than flattening it
@@ -350,14 +376,21 @@ func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 		lateEvidence = `WITH owner_cards AS (
 			SELECT card_id FROM hosting.card WHERE user_id=$2::bigint
 		)
-		SELECT e.usage_log_id, oc.card_id, e.evidence_ref, true AS assigned
+		SELECT e.usage_log_id, oc.card_id, e.evidence_ref, e.usage_at, true AS assigned
 		FROM owner_cards oc CROSS JOIN LATERAL (
-			SELECT a.usage_log_id, a.evidence_ref FROM hosting.usage_attribution a` + recordEvidenceJoin("a.evidence_ref") + `
-			WHERE a.status='assigned' AND a.card_id=oc.card_id AND ` + evidenceRange + `
+			SELECT a.usage_log_id, a.evidence_ref, a.usage_at FROM hosting.usage_attribution a` + recordEvidenceJoin("a.evidence_ref") + `
+			WHERE a.status='assigned' AND a.card_id=oc.card_id AND a.usage_at IS NULL AND ` + evidenceRange + `
 			OFFSET 0
 		) e
 		UNION ALL
-		SELECT e.usage_log_id, oc.card_id, e.evidence_ref, false AS assigned
+		SELECT e.usage_log_id, oc.card_id, e.evidence_ref, e.usage_at, true AS assigned
+		FROM owner_cards oc CROSS JOIN LATERAL (
+			SELECT a.usage_log_id, a.evidence_ref, a.usage_at FROM hosting.usage_attribution a
+			WHERE a.status='assigned' AND a.card_id=oc.card_id AND ` + usageAtRange + `
+			OFFSET 0
+		) e
+		UNION ALL
+		SELECT e.usage_log_id, oc.card_id, e.evidence_ref, NULL::timestamptz AS usage_at, false AS assigned
 		FROM owner_cards oc CROSS JOIN LATERAL (
 			SELECT a.usage_log_id, a.evidence_ref FROM hosting.usage_attribution a` + recordEvidenceJoin("a.evidence_ref") + `
 			WHERE a.status='pending' AND a.pending_reason='` + recordIntentReason + `'
@@ -369,16 +402,15 @@ func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 
 	// Use native time for missing/invalid assignments; for a valid assignment
 	// use effective time even if it moves the row out of this native window.
-	// The evidence arm is disjoint: valid frozen time is before expiry and
-	// hence before native time, so a late match cannot be left of the window.
-	// The range index alone proves no identity or term; revalidate against the
-	// owner-matched card and exact native log before using a late candidate.
+	// The evidence arm is disjoint: u.created_at>=$4 cannot overlap arm 1.
+	// Explicit usage_at rows cover both cross-expiry and cross-window settlements;
+	// legacy hosting_record_v1 rows still require u.created_at>=c.expires_at.
 	return `SELECT c.card_id AS card_id, c.expires_at AS expires_at,
 			u.subscription_id AS subscription_id, u.group_id AS group_id,
 			u.` + amountField + ` AS amount, t.usage_at IS NOT NULL AS assigned
 		FROM public.usage_logs u` + assignedUsageJoin + `
 		WHERE u.created_at>=$3::timestamptz AND u.created_at<$4::timestamptz
-			AND ` + ownerScope + nativeCard + `
+			AND ` + ownerScope + nativeCard + hostingScopeFilter + `
 			AND (t.usage_at IS NULL OR (t.usage_at>=$3::timestamptz AND t.usage_at<$4::timestamptz))
 		UNION ALL
 		SELECT CASE WHEN e.assigned THEN c.card_id END, c.expires_at, u.subscription_id, u.group_id,
@@ -386,8 +418,8 @@ func windowUsageRows(amountField string, scoped, assignedOnly bool) string {
 		FROM (` + lateEvidence + `) AS e
 		JOIN public.usage_logs u ON u.id=e.usage_log_id
 		JOIN hosting.card c ON c.card_id=e.card_id AND c.user_id=u.user_id` + recordEvidenceJoin("e.evidence_ref") + `
-		WHERE u.created_at>=$4::timestamptz AND u.created_at>=c.expires_at AND ` + ownerScope + `
-			AND (` + assignedUsageTime("e.evidence_ref") + `) IS NOT NULL`
+		WHERE u.created_at>=$4::timestamptz AND (u.created_at>=c.expires_at OR e.usage_at IS NOT NULL) AND ` + ownerScope + `
+			AND (` + assignedUsageTime("e.evidence_ref", "e.usage_at") + `) IS NOT NULL`
 }
 
 // WindowUsed returns the same-origin attributed usage within the window:
@@ -407,6 +439,36 @@ func (r *Runtime) WindowUsed(ctx context.Context, cardID int64, startsAt, endsAt
 
 // ---- attribution ----
 
+// assignAttributionWithUsageAt writes an assigned attribution row with an
+// explicit effective usage_at timestamp so cross-expiry settlements remain
+// bound to the card in which the request was admitted.
+func (r *Runtime) assignAttributionWithUsageAt(ctx context.Context, usageLogID int64, card Card, usageAt time.Time, evidence string, assignedAt time.Time) error {
+	if err := ValidateAttributionGuard(card.UserID, usageAt, card); err != nil {
+		return err
+	}
+	if _, err := r.qu.ExecContext(ctx, `INSERT INTO hosting.usage_attribution
+		(usage_log_id, card_id, status, pending_reason, evidence_ref, assigned_at, usage_at)
+		VALUES ($1,$2,'assigned',NULL,$3,$4,$5) ON CONFLICT (usage_log_id) DO NOTHING`,
+		usageLogID, card.CardID, evidence, assignedAt, usageAt); err != nil {
+		return err
+	}
+	return r.verifyAssignedAttribution(ctx, usageLogID, card.CardID)
+}
+
+func (r *Runtime) verifyAssignedAttribution(ctx context.Context, usageLogID, cardID int64) error {
+	// Re-read to detect drift (batch replay wrote a different card).
+	var gotCard sql.NullInt64
+	var status string
+	if err := queryRow(ctx, r.qu, `SELECT card_id, status FROM hosting.usage_attribution WHERE usage_log_id=$1`,
+		[]any{&gotCard, &status}, usageLogID); err != nil {
+		return err
+	}
+	if status != string(AttrAssigned) || !gotCard.Valid || gotCard.Int64 != cardID {
+		return fmt.Errorf("%w: usage_log=%d already owned by card=%v status=%s", ErrAttributionConflict, usageLogID, gotCard.Int64, status)
+	}
+	return nil
+}
+
 // AssignAttribution writes an assigned attribution row. On conflict the
 // existing row must carry identical card_id / status, otherwise conflict.
 func (r *Runtime) AssignAttribution(ctx context.Context, usageLogID int64, card Card, usageAt time.Time, evidence string, assignedAt time.Time) error {
@@ -419,17 +481,7 @@ func (r *Runtime) AssignAttribution(ctx context.Context, usageLogID int64, card 
 		usageLogID, card.CardID, evidence, assignedAt); err != nil {
 		return err
 	}
-	// Re-read to detect drift (batch replay wrote a different card).
-	var gotCard sql.NullInt64
-	var status string
-	if err := queryRow(ctx, r.qu, `SELECT card_id, status FROM hosting.usage_attribution WHERE usage_log_id=$1`,
-		[]any{&gotCard, &status}, usageLogID); err != nil {
-		return err
-	}
-	if status != string(AttrAssigned) || !gotCard.Valid || gotCard.Int64 != card.CardID {
-		return fmt.Errorf("%w: usage_log=%d already owned by card=%v status=%s", ErrAttributionConflict, usageLogID, gotCard.Int64, status)
-	}
-	return nil
+	return r.verifyAssignedAttribution(ctx, usageLogID, card.CardID)
 }
 
 // PendingAttribution writes a pending reason without a card.
@@ -483,6 +535,7 @@ func (r *Runtime) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, erro
 // optimistic CAS on the settings value: another concurrent publish with a
 // stale read fails and the caller retries. published_at is the DB clock.
 func (r *Runtime) PublishPolicy(ctx context.Context, v PolicyVersion) (PolicyVersion, error) {
+	v.PlanCode = strings.TrimSpace(v.PlanCode)
 	if v.PlanCode == "" {
 		v.PlanCode = "default"
 	}

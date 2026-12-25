@@ -50,6 +50,9 @@ const (
 	AttrPending  AttributionStatus = "pending"
 )
 
+// billingTypeHosting mirrors service.BillingTypeHosting without importing internal/service.
+const billingTypeHosting = 2
+
 // Card is the customer-card entity row.
 type Card struct {
 	CardID      int64      `json:"card_id"`

@@ -128,11 +128,12 @@ func ApplyRecordRecovery(ctx context.Context, db *sql.DB, scope RequestWindowSco
 
 	// Pin the entire native set before touching hosting state, including IDs
 	// that will not be written. Match the row lock used by the existing writer.
+	where, scopeArgs := usageLogScopeSQL("", scope)
 	for _, item := range ordered {
 		var id int64
 		if err := tx.QueryRowContext(ctx, `SELECT id FROM public.usage_logs
-			WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4 FOR NO KEY UPDATE`,
-			item.UsageLogID, scope.UserID, scope.SubscriptionID, scope.GroupID).Scan(&id); err != nil {
+			WHERE id=$1 AND `+where+` FOR NO KEY UPDATE`,
+			append([]any{item.UsageLogID}, scopeArgs...)...).Scan(&id); err != nil {
 			return err
 		}
 	}
@@ -178,10 +179,11 @@ func inspectRecordRecoveryItem(ctx context.Context, tx *sql.Tx, scope RequestWin
 		// can match the preflight intent. Lock it before reading its evidence.
 		join, lock = "JOIN", " FOR UPDATE OF a"
 	}
+	joinWhere, joinScopeArgs := usageLogScopeSQL("u.", scope)
 	err := tx.QueryRowContext(ctx, `SELECT u.created_at, a.usage_log_id, a.status, a.pending_reason, a.evidence_ref, a.card_id, a.assigned_at
 		FROM public.usage_logs u `+join+` hosting.usage_attribution a ON a.usage_log_id=u.id
-		WHERE u.id=$1 AND u.user_id=$2 AND u.subscription_id=$3 AND u.group_id=$4`+lock,
-		id, scope.UserID, scope.SubscriptionID, scope.GroupID).
+		WHERE u.id=$1 AND `+joinWhere+lock,
+		append([]any{id}, joinScopeArgs...)...).
 		Scan(&nativeAt, &attributionID, &status, &reason, &evidence, &cardID, &assignedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		item.Status = RecordRecoverySourceNotVisible

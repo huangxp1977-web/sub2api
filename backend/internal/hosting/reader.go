@@ -62,8 +62,15 @@ func (r *Runtime) checkCardAdmission(ctx context.Context, card Card, now time.Ti
 			return Admission{}, err
 		}
 		if st == nil {
-			a.PendingReasons = append(a.PendingReasons, string(kind)+":window_missing")
-			continue
+			vst, pendingReason, err := r.virtualWindowState(ctx, card, kind, now)
+			if err != nil {
+				return Admission{}, err
+			}
+			if pendingReason != "" {
+				a.PendingReasons = append(a.PendingReasons, string(kind)+":"+pendingReason)
+				continue
+			}
+			st = vst
 		}
 		switch kind {
 		case Window5h:
@@ -81,6 +88,77 @@ func (r *Runtime) checkCardAdmission(ctx context.Context, card Card, now time.Ti
 	}
 	a.Allowed = len(a.Blocked) == 0 && len(a.PendingReasons) == 0
 	return a, nil
+}
+
+// virtualWindowState implements demand-driven (1A) admission for an idle card
+// with no active window of kind covering now. It never writes to the database;
+// any gap, untrusted predecessor, or missing/invalid policy fails closed.
+func (r *Runtime) virtualWindowState(ctx context.Context, card Card, kind WindowKind, now time.Time) (*WindowState, string, error) {
+	last, err := r.LastWindowBefore(ctx, card.CardID, kind, now.Truncate(time.Microsecond))
+	if err != nil {
+		return nil, "", err
+	}
+	if last != nil && (last.CoverageStatus != CoverageVerified || strings.TrimSpace(last.EvidenceRef) == "" ||
+		last.StartsAt.Before(card.EffectiveAt) || last.CapacityUSD == nil || *last.CapacityUSD <= 0 ||
+		!finiteWindowAmount(*last.CapacityUSD)) {
+		return nil, "window_missing", nil
+	}
+	hasGap, err := r.hasVirtualWindowGap(ctx, card, last)
+	if err != nil {
+		return nil, "", err
+	}
+	if hasGap {
+		return nil, "window_missing", nil
+	}
+	capPtr, err := r.CapacityForPlanWindow(ctx, card.PlanCode, now, kind)
+	if errors.Is(err, ErrNoPolicy) {
+		return nil, "policy_missing", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if capPtr == nil || *capPtr <= 0 || !finiteWindowAmount(*capPtr) {
+		return nil, "policy_missing", nil
+	}
+	capVal := *capPtr
+	return &WindowState{
+		Kind:         kind,
+		CapacityUSD:  &capVal,
+		UsedUSD:      0,
+		RemainingUSD: capVal,
+		Coverage:     CoverageVerified,
+		Pending:      false,
+	}, "", nil
+}
+
+// hasVirtualWindowGap checks whether any hosting-scoped unassigned/pending row
+// exists in the card term, or any already-assigned row on this card falls
+// outside the closed predecessor window and therefore lacks a covering window.
+func (r *Runtime) hasVirtualWindowGap(ctx context.Context, card Card, last *CardWindow) (bool, error) {
+	if card.ExpiresAt == nil {
+		return true, nil
+	}
+	if last == nil {
+		var exists bool
+		err := queryRow(ctx, r.qu, `SELECT EXISTS (
+			SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
+			WHERE NOT w.assigned OR w.card_id=$1::bigint
+		)`, []any{&exists}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt)
+		return exists, err
+	}
+	var unassigned bool
+	if err := queryRow(ctx, r.qu, `SELECT EXISTS (
+		SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
+		WHERE NOT w.assigned
+	)`, []any{&unassigned}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt); err != nil || unassigned {
+		return unassigned, err
+	}
+	var uncoveredAssigned bool
+	err := queryRow(ctx, r.qu, `SELECT EXISTS (
+		SELECT 1 FROM (`+windowUsageRows(AmountField, false, false)+`) AS w
+		WHERE w.card_id=$1::bigint
+	)`, []any{&uncoveredAssigned}, card.CardID, card.UserID, last.EndsAt, *card.ExpiresAt)
+	return uncoveredAssigned, err
 }
 
 // WindowState computes the live state of one kind. nil, nil means no current

@@ -52,7 +52,7 @@ func TestReview413HotWindowsAndSameCardPG(t *testing.T) {
    FROM generate_series($5::integer,$6::integer) g RETURNING id
   ) INSERT INTO hosting.usage_attribution (usage_log_id,card_id,status,evidence_ref,assigned_at)
   SELECT id,$7,'assigned','isolated:Review413:ordinary',now() FROM ins`
-		if _, err := db.ExecContext(ctx, bulk, scope.UserID, scope.SubscriptionID, scope.GroupID, exp, first, last, next.CardID); err != nil {
+		if _, err := db.ExecContext(ctx, bulk, scope.UserID, *scope.SubscriptionID, scope.GroupID, exp, first, last, next.CardID); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := db.ExecContext(ctx, `ANALYZE public.usage_logs; ANALYZE hosting.usage_attribution; ANALYZE hosting.card`); err != nil {

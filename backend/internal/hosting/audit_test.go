@@ -26,7 +26,7 @@ func auditWindowRows() *sqlmock.Rows {
 func auditAttributionRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
 		"usage_log_id", "status", "card_id", "pending_reason", "evidence_ref", "assigned_at",
-		"id", "user_id", "created_at", "actual_cost",
+		"id", "user_id", "created_at", "actual_cost", "usage_at",
 	})
 }
 
@@ -66,14 +66,14 @@ func TestAuditHostingData_FlagsTermPlanWindowAndAttributionIssues(t *testing.T) 
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
 		auditAttributionRows().
-			AddRow(int64(1001), "assigned", int64(2), nil, "ev:a:1001", assignedAt, int64(1001), int64(99), decStart.Add(time.Hour), 1.5).
-			AddRow(int64(1002), "assigned", int64(3), nil, "ev:a:1002", assignedAt, int64(1002), int64(20), novEnd, 2.0).
-			AddRow(int64(1003), "assigned", int64(3), nil, "ev:a:1003", assignedAt, nil, nil, nil, nil).
-			AddRow(int64(1004), "pending", int64(2), "unproven_boundary", "ev:a:1004", nil, int64(1004), int64(10), decStart.Add(2*time.Hour), 0.5).
-			AddRow(int64(1005), "assigned", int64(999), nil, "ev:a:1005", assignedAt, int64(1005), int64(20), decStart.Add(time.Hour), 0.2).
-			AddRow(int64(1006), "assigned", nil, nil, "ev:a:1006", assignedAt, int64(1006), int64(20), decStart.Add(time.Hour), 0.1).
-			AddRow(int64(1007), "assigned", int64(3), nil, "ev:a:1007", assignedAt, int64(1007), int64(20), novStart.Add(-time.Second), 0.3).
-			AddRow(int64(1008), "mystery", int64(3), nil, "ev:a:1008", nil, int64(1008), int64(20), novStart.Add(time.Hour), 0.4),
+			AddRow(int64(1001), "assigned", int64(2), nil, "ev:a:1001", assignedAt, int64(1001), int64(99), decStart.Add(time.Hour), 1.5, nil).
+			AddRow(int64(1002), "assigned", int64(3), nil, "ev:a:1002", assignedAt, int64(1002), int64(20), novEnd, 2.0, nil).
+			AddRow(int64(1003), "assigned", int64(3), nil, "ev:a:1003", assignedAt, nil, nil, nil, nil, nil).
+			AddRow(int64(1004), "pending", int64(2), "unproven_boundary", "ev:a:1004", nil, int64(1004), int64(10), decStart.Add(2*time.Hour), 0.5, nil).
+			AddRow(int64(1005), "assigned", int64(999), nil, "ev:a:1005", assignedAt, int64(1005), int64(20), decStart.Add(time.Hour), 0.2, nil).
+			AddRow(int64(1006), "assigned", nil, nil, "ev:a:1006", assignedAt, int64(1006), int64(20), decStart.Add(time.Hour), 0.1, nil).
+			AddRow(int64(1007), "assigned", int64(3), nil, "ev:a:1007", assignedAt, int64(1007), int64(20), novStart.Add(-time.Second), 0.3, nil).
+			AddRow(int64(1008), "mystery", int64(3), nil, "ev:a:1008", nil, int64(1008), int64(20), novStart.Add(time.Hour), 0.4, nil),
 	)
 
 	rt := NewRuntime(db)
@@ -219,10 +219,10 @@ func TestAuditHostingData_CleanDatasetProducesZeroBlockingErrorsAndAccurateActua
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
 		auditAttributionRows().
-			AddRow(int64(2001), "assigned", int64(1), nil, "ev:a:2001", c1Eff.Add(time.Hour), int64(2001), int64(10), c1Eff.Add(30*time.Minute), 1.25).
-			AddRow(int64(2002), "assigned", int64(1), nil, "ev:a:2002", c1Eff.Add(6*time.Hour), int64(2002), int64(10), c1Eff.Add(5*time.Hour), 2.50).
-			AddRow(int64(2003), "assigned", int64(2), nil, "ev:a:2003", c2Eff.Add(time.Hour), int64(2003), int64(20), c2Eff.Add(time.Minute), 4.00).
-			AddRow(int64(2004), "pending", nil, "awaiting_evidence", "ev:a:2004", nil, int64(2004), int64(10), c1Eff.Add(7*time.Hour), 0.75),
+			AddRow(int64(2001), "assigned", int64(1), nil, "ev:a:2001", c1Eff.Add(time.Hour), int64(2001), int64(10), c1Eff.Add(30*time.Minute), 1.25, nil).
+			AddRow(int64(2002), "assigned", int64(1), nil, "ev:a:2002", c1Eff.Add(6*time.Hour), int64(2002), int64(10), c1Eff.Add(5*time.Hour), 2.50, nil).
+			AddRow(int64(2003), "assigned", int64(2), nil, "ev:a:2003", c2Eff.Add(time.Hour), int64(2003), int64(20), c2Eff.Add(time.Minute), 4.00, nil).
+			AddRow(int64(2004), "pending", nil, "awaiting_evidence", "ev:a:2004", nil, int64(2004), int64(10), c1Eff.Add(7*time.Hour), 0.75, nil),
 	)
 
 	rt := NewRuntime(db)
@@ -313,9 +313,9 @@ func TestAuditHostingData_ValidLateSettledEvidencePassesAndCountsInSummary(t *te
 	)
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
 		auditAttributionRows().
-			AddRow(int64(3000), "assigned", int64(1), nil, "ev:a:3000", c1Eff.Add(time.Hour), int64(3000), int64(10), c1Eff.Add(30*time.Minute), 1.25).
-			AddRow(int64(3001), "assigned", int64(1), nil, validRef, lateCreated.Add(time.Second), int64(3001), int64(10), lateCreated, 2.50).
-			AddRow(int64(3002), "assigned", int64(1), nil, validBoundaryRef, c1Exp.Add(time.Second), int64(3002), int64(10), c1Exp, 3.00),
+			AddRow(int64(3000), "assigned", int64(1), nil, "ev:a:3000", c1Eff.Add(time.Hour), int64(3000), int64(10), c1Eff.Add(30*time.Minute), 1.25, nil).
+			AddRow(int64(3001), "assigned", int64(1), nil, validRef, lateCreated.Add(time.Second), int64(3001), int64(10), lateCreated, 2.50, nil).
+			AddRow(int64(3002), "assigned", int64(1), nil, validBoundaryRef, c1Exp.Add(time.Second), int64(3002), int64(10), c1Exp, 3.00, nil),
 	)
 
 	report, err := NewRuntime(db).AuditHostingData(context.Background(), now)
@@ -365,23 +365,23 @@ func TestAuditHostingData_InvalidLateSettledEvidenceFlaggedOutsideCardTerm(t *te
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
 		auditAttributionRows().
 			// Wrong card_id
-			AddRow(int64(4001), "assigned", int64(1), nil, "hosting_record_v1/4001/99/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4001), int64(10), lateCreated, 1.0).
+			AddRow(int64(4001), "assigned", int64(1), nil, "hosting_record_v1/4001/99/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4001), int64(10), lateCreated, 1.0, nil).
 			// Wrong usage_log_id
-			AddRow(int64(4002), "assigned", int64(1), nil, "hosting_record_v1/9999/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4002), int64(10), lateCreated, 1.0).
+			AddRow(int64(4002), "assigned", int64(1), nil, "hosting_record_v1/9999/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4002), int64(10), lateCreated, 1.0, nil).
 			// admitted_at at card expiry (outside [effective_at, expires_at))
-			AddRow(int64(4003), "assigned", int64(1), nil, "hosting_record_v1/4003/1/"+c1Exp.Format(time.RFC3339Nano), lateCreated, int64(4003), int64(10), lateCreated, 1.0).
+			AddRow(int64(4003), "assigned", int64(1), nil, "hosting_record_v1/4003/1/"+c1Exp.Format(time.RFC3339Nano), lateCreated, int64(4003), int64(10), lateCreated, 1.0, nil).
 			// admitted_at before card effective_at
-			AddRow(int64(4004), "assigned", int64(1), nil, "hosting_record_v1/4004/1/"+c1Eff.Add(-time.Second).Format(time.RFC3339Nano), lateCreated, int64(4004), int64(10), lateCreated, 1.0).
+			AddRow(int64(4004), "assigned", int64(1), nil, "hosting_record_v1/4004/1/"+c1Eff.Add(-time.Second).Format(time.RFC3339Nano), lateCreated, int64(4004), int64(10), lateCreated, 1.0, nil).
 			// Unparseable timestamp / trailing suffix
-			AddRow(int64(4005), "assigned", int64(1), nil, "hosting_record_v1/4005/1/2026-02-30T12:00:00Z", lateCreated, int64(4005), int64(10), lateCreated, 1.0).
+			AddRow(int64(4005), "assigned", int64(1), nil, "hosting_record_v1/4005/1/2026-02-30T12:00:00Z", lateCreated, int64(4005), int64(10), lateCreated, 1.0, nil).
 			// Non-canonical trailing zeros (rejected by repo.go regex)
-			AddRow(int64(4006), "assigned", int64(1), nil, "hosting_record_v1/4006/1/2026-12-31T15:59:00.100000Z", lateCreated, int64(4006), int64(10), lateCreated, 1.0).
+			AddRow(int64(4006), "assigned", int64(1), nil, "hosting_record_v1/4006/1/2026-12-31T15:59:00.100000Z", lateCreated, int64(4006), int64(10), lateCreated, 1.0, nil).
 			// Non-UTC offset
-			AddRow(int64(4007), "assigned", int64(1), nil, "hosting_record_v1/4007/1/2026-12-31T15:59:00+00:00", lateCreated, int64(4007), int64(10), lateCreated, 1.0).
+			AddRow(int64(4007), "assigned", int64(1), nil, "hosting_record_v1/4007/1/2026-12-31T15:59:00+00:00", lateCreated, int64(4007), int64(10), lateCreated, 1.0, nil).
 			// Sub-microsecond precision (7 fractional digits, rejected by PG regex)
-			AddRow(int64(4008), "assigned", int64(1), nil, "hosting_record_v1/4008/1/2026-12-31T15:59:00.1234567Z", lateCreated, int64(4008), int64(10), lateCreated, 1.0).
+			AddRow(int64(4008), "assigned", int64(1), nil, "hosting_record_v1/4008/1/2026-12-31T15:59:00.1234567Z", lateCreated, int64(4008), int64(10), lateCreated, 1.0, nil).
 			// Native usage before card effective_at must never be rescued by hosting_record_v1/
-			AddRow(int64(4009), "assigned", int64(1), nil, "hosting_record_v1/4009/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4009), int64(10), c1Eff.Add(-time.Second), 1.0),
+			AddRow(int64(4009), "assigned", int64(1), nil, "hosting_record_v1/4009/1/"+inTerm.Format(time.RFC3339Nano), lateCreated, int64(4009), int64(10), c1Eff.Add(-time.Second), 1.0, nil),
 	)
 
 	report, err := NewRuntime(db).AuditHostingData(context.Background(), now)

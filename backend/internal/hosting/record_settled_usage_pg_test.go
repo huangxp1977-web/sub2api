@@ -134,7 +134,7 @@ func TestRecordSettledUsageRejectsForeignTuplePG(t *testing.T) {
 		frozen RequestAdmission
 	}{
 		{previewFixtureScope(seedUserOnly(t, db, ctx)), id, RequestAdmission{}},
-		{RequestWindowScope{scope.UserID, scope.SubscriptionID + 1, scope.GroupID}, id, frozen},
+		{RequestWindowScope{scope.UserID, int64Ptr(*scope.SubscriptionID + 1), scope.GroupID}, id, frozen},
 		{RequestWindowScope{scope.UserID, scope.SubscriptionID, scope.GroupID + 1}, id, frozen},
 		{scope, id, RequestAdmission{userID: scope.UserID + 1, cardID: card.CardID, admittedAt: now}},
 		{scope, id, RequestAdmission{userID: scope.UserID}},

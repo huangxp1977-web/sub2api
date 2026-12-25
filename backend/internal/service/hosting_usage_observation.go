@@ -22,9 +22,16 @@ type HostingUsageObservation struct {
 	issue  hosting.RecordIdentityStatus
 }
 
-func (o HostingUsageObservation) matches(userID, subscriptionID, groupID int64) bool {
+func equalOptionalInt64(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
+}
+
+func (o HostingUsageObservation) matches(userID int64, subscriptionID *int64, groupID int64) bool {
 	return o.scope.UserID > 0 && o.scope.UserID == userID &&
-		o.scope.SubscriptionID == subscriptionID && o.scope.GroupID == groupID
+		equalOptionalInt64(o.scope.SubscriptionID, subscriptionID) && o.scope.GroupID == groupID
 }
 
 func hostingRecordScope(userID int64, key *APIKey, sub *UserSubscription) hosting.RequestWindowScope {
@@ -33,7 +40,8 @@ func hostingRecordScope(userID int64, key *APIKey, sub *UserSubscription) hostin
 		sub == nil || sub.ID <= 0 || sub.UserID != userID || sub.GroupID != *key.GroupID {
 		return hosting.RequestWindowScope{}
 	}
-	return hosting.RequestWindowScope{UserID: userID, SubscriptionID: sub.ID, GroupID: sub.GroupID}
+	subID := sub.ID
+	return hosting.RequestWindowScope{UserID: userID, SubscriptionID: &subID, GroupID: sub.GroupID}
 }
 
 // FreezeHostingUsageObservation is called only at the first Claude Messages

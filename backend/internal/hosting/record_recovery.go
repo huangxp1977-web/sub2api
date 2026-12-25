@@ -19,7 +19,16 @@ const recordIntentReason = "recording_intent_v1"
 var ErrRecordIntentMissing = errors.New("hosting: recording intent missing; reconcile checkpoint gap")
 
 func validRecordRecoveryScope(scope RequestWindowScope, id int64) bool {
-	return id > 0 && scope.UserID > 0 && scope.SubscriptionID > 0 && scope.GroupID > 0
+	return id > 0 && scope.valid()
+}
+
+func usageLogScopeSQL(alias string, scope RequestWindowScope) (string, []any) {
+	if scope.SubscriptionID != nil {
+		return alias + `user_id=$2 AND ` + alias + `subscription_id=$3 AND ` + alias + `group_id=$4`,
+			[]any{scope.UserID, *scope.SubscriptionID, scope.GroupID}
+	}
+	return alias + `user_id=$2 AND ` + alias + `group_id=$3 AND ` + alias + `subscription_id IS NULL AND ` + alias + `billing_type=$4`,
+		[]any{scope.UserID, scope.GroupID, billingTypeHosting}
 }
 
 func recordIntentEvidence(id int64, frozen RequestAdmission) string {
@@ -107,9 +116,11 @@ func CheckpointNativeRecordUsage(ctx context.Context, db *sql.DB, scope RequestW
 		return status, err
 	}
 	var exact bool
+	where, scopeArgs := usageLogScopeSQL("", scope)
+	args := append(append([]any{id}, scopeArgs...), keyID, accountID)
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM public.usage_logs
-		WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4 AND api_key_id=$5 AND account_id=$6)`,
-		id, scope.UserID, scope.SubscriptionID, scope.GroupID, keyID, accountID).Scan(&exact); err != nil {
+		WHERE id=$1 AND `+where+` AND api_key_id=$5 AND account_id=$6)`,
+		args...).Scan(&exact); err != nil {
 		return "", err
 	}
 	if !exact {
@@ -170,18 +181,22 @@ func CheckpointSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindow
 func insertRecordIntent(ctx context.Context, tx *sql.Tx, scope RequestWindowScope, id int64, frozen RequestAdmission) error {
 	evidence := recordIntentEvidence(id, frozen)
 	var storedID int64
+	where, scopeArgs := usageLogScopeSQL("", scope)
+	insertArgs := append(append([]any{id}, scopeArgs...), recordIntentReason, evidence)
 	err := tx.QueryRowContext(ctx, `INSERT INTO hosting.usage_attribution (usage_log_id, status, pending_reason, evidence_ref)
 		SELECT id, 'pending', $5, $6 FROM public.usage_logs
-		WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4
+		WHERE id=$1 AND `+where+`
 		ON CONFLICT (usage_log_id) DO NOTHING RETURNING usage_log_id`,
-		id, scope.UserID, scope.SubscriptionID, scope.GroupID, recordIntentReason, evidence).Scan(&storedID)
+		insertArgs...).Scan(&storedID)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Only the same authorized intent is an idempotent checkpoint.
+		joinWhere, joinScopeArgs := usageLogScopeSQL("u.", scope)
+		selectArgs := append(append([]any{id}, joinScopeArgs...), recordIntentReason, evidence)
 		err = tx.QueryRowContext(ctx, `SELECT a.usage_log_id FROM hosting.usage_attribution a
 			JOIN public.usage_logs u ON u.id=a.usage_log_id
-			WHERE u.id=$1 AND u.user_id=$2 AND u.subscription_id=$3 AND u.group_id=$4
+			WHERE u.id=$1 AND `+joinWhere+`
 			  AND a.status='pending' AND a.pending_reason=$5 AND a.evidence_ref=$6`,
-			id, scope.UserID, scope.SubscriptionID, scope.GroupID, recordIntentReason, evidence).Scan(&storedID)
+			selectArgs...).Scan(&storedID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: cannot checkpoint usage log %d in authorized scope", ErrAttributionConflict, id)
 		}
@@ -231,9 +246,10 @@ func RecoverSettledUsage(ctx context.Context, db *sql.DB, scope RequestWindowSco
 
 func recoverSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScope, id int64) (SettledUsageResult, error) {
 	var nativeAt time.Time
+	where, scopeArgs := usageLogScopeSQL("", scope)
 	err := tx.QueryRowContext(ctx, `SELECT created_at FROM public.usage_logs
-		WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4 FOR NO KEY UPDATE`,
-		id, scope.UserID, scope.SubscriptionID, scope.GroupID).Scan(&nativeAt)
+		WHERE id=$1 AND `+where+` FOR NO KEY UPDATE`,
+		append([]any{id}, scopeArgs...)...).Scan(&nativeAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return SettledUsageResult{}, fmt.Errorf("%w: native usage log not found in authorized scope", ErrInvalidEvent)
 	}

@@ -115,7 +115,8 @@ func TestHostingRecoveryInputRequiresExactUniquePositiveIDs(t *testing.T) {
 }
 
 func TestHostingRecoveryRequiresExactAuthorizedScopeTuple(t *testing.T) {
-	want := hosting.RequestWindowScope{UserID: 11, SubscriptionID: 9, GroupID: 12}
+	subID := int64(9)
+	want := hosting.RequestWindowScope{UserID: 11, SubscriptionID: &subID, GroupID: 12}
 	if !hostingRecoveryScopeAllowed("11:9:12,22:8:3", want) {
 		t.Fatal("exact authorized scope should be accepted")
 	}

@@ -72,7 +72,7 @@ func TestRecoverSettledUsageOutOfScopePG(t *testing.T) {
 	intent := recoveryAttributionSnapshot(t, ctx, db, id)
 	for _, foreign := range []RequestWindowScope{
 		{UserID: scope.UserID + 1, SubscriptionID: scope.SubscriptionID, GroupID: scope.GroupID},
-		{UserID: scope.UserID, SubscriptionID: scope.SubscriptionID + 1, GroupID: scope.GroupID},
+		{UserID: scope.UserID, SubscriptionID: int64Ptr(*scope.SubscriptionID + 1), GroupID: scope.GroupID},
 		foreign,
 	} {
 		if got, err := RecoverSettledUsage(ctx, db, foreign, id); !errors.Is(err, ErrInvalidEvent) || got != (SettledUsageResult{}) {

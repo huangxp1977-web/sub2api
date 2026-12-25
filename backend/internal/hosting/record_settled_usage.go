@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -31,8 +32,14 @@ type SettledUsageWindow struct {
 // the card lock sees a preceding writer's windows; roll back tx on error.
 // This function neither admits requests nor selects a card. The zero frozen
 // token denotes missing evidence, not permission to infer an assignment.
+//
+// When scope.SubscriptionID is nil (pure hosting), the native row must have
+// subscription_id IS NULL AND billing_type = 2; attribution writes
+// usage_at = frozen.AdmittedAt so cross-expiry settlements commit atomically
+// as assigned, and missing 5h/7d windows are opened demand-driven as verified
+// [frozen.AdmittedAt, +5h/+168h) rows.
 func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScope, usageLogID int64, frozen RequestAdmission) (SettledUsageResult, error) {
-	if ctx == nil || tx == nil || usageLogID <= 0 || scope.UserID <= 0 || scope.SubscriptionID <= 0 || scope.GroupID <= 0 {
+	if ctx == nil || tx == nil || usageLogID <= 0 || !scope.valid() {
 		return SettledUsageResult{}, fmt.Errorf("%w: invalid settled usage input", ErrInvalidEvent)
 	}
 	hasToken := frozen != (RequestAdmission{})
@@ -43,9 +50,16 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 	// Serialize observations of this exact log, including tokenless writers.
 	// Never search by provider account, key, or an approximate timestamp.
 	var nativeAt time.Time
-	err := tx.QueryRowContext(ctx, `SELECT created_at FROM public.usage_logs
-		WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4 FOR NO KEY UPDATE`,
-		usageLogID, scope.UserID, scope.SubscriptionID, scope.GroupID).Scan(&nativeAt)
+	var err error
+	if scope.SubscriptionID != nil {
+		err = tx.QueryRowContext(ctx, `SELECT created_at FROM public.usage_logs
+			WHERE id=$1 AND user_id=$2 AND subscription_id=$3 AND group_id=$4 FOR NO KEY UPDATE`,
+			usageLogID, scope.UserID, *scope.SubscriptionID, scope.GroupID).Scan(&nativeAt)
+	} else {
+		err = tx.QueryRowContext(ctx, `SELECT created_at FROM public.usage_logs
+			WHERE id=$1 AND user_id=$2 AND group_id=$3 AND subscription_id IS NULL AND billing_type=$4 FOR NO KEY UPDATE`,
+			usageLogID, scope.UserID, scope.GroupID, billingTypeHosting).Scan(&nativeAt)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return SettledUsageResult{}, fmt.Errorf("%w: native usage log not found in authorized scope", ErrInvalidEvent)
 	}
@@ -66,9 +80,9 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 		}
 		evidence = fmt.Sprintf("%s:card:%d", evidence, card.CardID)
 		reason = ""
-		if ValidateCardInterval(card, nativeAt) != nil {
-			// This direct writer cannot create an out-of-term assignment.
-			// Only exact-ID recovery can promote a cross-expiry checkpoint.
+		if scope.SubscriptionID != nil && ValidateCardInterval(card, nativeAt) != nil {
+			// The legacy subscription-scoped direct writer cannot create an
+			// out-of-term assignment without usage_at.
 			reason = "native_usage_outside_frozen_card_term"
 		}
 	}
@@ -81,7 +95,11 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 		} else {
 			var assignedAt time.Time
 			if err = tx.QueryRowContext(ctx, `SELECT transaction_timestamp()`).Scan(&assignedAt); err == nil {
-				err = rt.AssignAttribution(ctx, usageLogID, card, nativeAt, evidence, assignedAt)
+				if scope.SubscriptionID == nil {
+					err = rt.assignAttributionWithUsageAt(ctx, usageLogID, card, frozen.AdmittedAt(), evidence, assignedAt)
+				} else {
+					err = rt.AssignAttribution(ctx, usageLogID, card, nativeAt, evidence, assignedAt)
+				}
 			}
 		}
 		if err != nil {
@@ -107,7 +125,20 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 		evidence = fmt.Sprintf("%s:card:%d", evidence, card.CardID)
 	}
 	usageAt := nativeAt
-	if ValidateCardInterval(card, nativeAt) != nil {
+	if scope.SubscriptionID == nil {
+		var assignedTime sql.NullTime
+		var storedEvidence string
+		err := queryRow(ctx, tx, `SELECT t.usage_at, a.evidence_ref FROM public.usage_logs u`+assignedUsageJoin+`
+			WHERE u.id=$1 AND a.card_id=$2`, []any{&assignedTime, &storedEvidence}, usageLogID, card.CardID)
+		if err != nil {
+			return SettledUsageResult{}, err
+		}
+		if !assignedTime.Valid || (hasToken && storedEvidence != evidence && storedEvidence != recordIntentEvidence(usageLogID, frozen)) {
+			return SettledUsageResult{}, fmt.Errorf("%w: canonical assignment for usage log %d is outside the card term", ErrAttributionConflict, usageLogID)
+		}
+		usageAt = assignedTime.Time
+		evidence = storedEvidence
+	} else if ValidateCardInterval(card, nativeAt) != nil {
 		var assignedAt sql.NullTime
 		err := queryRow(ctx, tx, `SELECT t.usage_at, a.evidence_ref FROM public.usage_logs u`+assignedUsageJoin+`
 			WHERE u.id=$1 AND a.card_id=$2`, []any{&assignedAt, &evidence}, usageLogID, card.CardID)
@@ -122,7 +153,12 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 	}
 
 	for _, kind := range []WindowKind{Window5h, Window7d} {
-		w, err := recordSettledUsageWindow(ctx, rt, scope, card, kind, usageAt, evidence)
+		var w SettledUsageWindow
+		if scope.SubscriptionID == nil {
+			w, err = recordDemandDrivenWindow(ctx, rt, card, kind, usageAt, evidence)
+		} else {
+			w, err = recordSettledUsageWindow(ctx, rt, scope, card, kind, usageAt, evidence)
+		}
 		if err != nil {
 			return SettledUsageResult{}, fmt.Errorf("hosting: observe settled usage %s window: %w", kind, err)
 		}
@@ -133,6 +169,79 @@ func RecordSettledUsage(ctx context.Context, tx *sql.Tx, scope RequestWindowScop
 		}
 	}
 	return stored, nil
+}
+
+func recordDemandDrivenWindow(ctx context.Context, rt *Runtime, card Card, kind WindowKind, at time.Time, evidence string) (SettledUsageWindow, error) {
+	existing, err := rt.WindowAtTime(ctx, card.CardID, kind, at)
+	if err == nil {
+		if existing.CoverageStatus != CoverageVerified || existing.CapacityUSD == nil || *existing.CapacityUSD <= 0 ||
+			!finiteWindowAmount(*existing.CapacityUSD) || existing.StartsAt.Before(card.EffectiveAt) ||
+			strings.TrimSpace(existing.EvidenceRef) == "" {
+			return SettledUsageWindow{PendingReason: "window_changed"}, nil
+		}
+		return SettledUsageWindow{WindowID: existing.WindowID}, nil
+	}
+	if !errors.Is(err, ErrNoWindow) {
+		return SettledUsageWindow{}, err
+	}
+
+	period, err := Period(kind)
+	if err != nil {
+		return SettledUsageWindow{}, err
+	}
+	start := at
+	end := start.Add(period)
+	if card.ExpiresAt == nil || !start.Before(*card.ExpiresAt) || start.Before(card.EffectiveAt) {
+		return SettledUsageWindow{PendingReason: "window_outside_card_term"}, nil
+	}
+	var overlap bool
+	if err := queryRow(ctx, rt.qu, `SELECT EXISTS (SELECT 1 FROM hosting.card_window
+		WHERE card_id=$1 AND window_kind=$2 AND starts_at<$3 AND ends_at>$4)`,
+		[]any{&overlap}, card.CardID, string(kind), end, start); err != nil {
+		return SettledUsageWindow{}, err
+	}
+	if overlap {
+		return SettledUsageWindow{PendingReason: "window_overlap"}, nil
+	}
+	capPtr, err := rt.CapacityForPlanWindow(ctx, card.PlanCode, start, kind)
+	if errors.Is(err, ErrNoPolicy) {
+		return SettledUsageWindow{PendingReason: "capacity_unverified"}, nil
+	}
+	if err != nil {
+		return SettledUsageWindow{}, err
+	}
+	if capPtr == nil || *capPtr <= 0 || !finiteWindowAmount(*capPtr) {
+		return SettledUsageWindow{PendingReason: "capacity_unverified"}, nil
+	}
+	checkEnd := end
+	if card.ExpiresAt.Before(checkEnd) {
+		checkEnd = *card.ExpiresAt
+	}
+	var complete bool
+	if err := queryRow(ctx, rt.qu, `SELECT NOT EXISTS (
+		SELECT 1 FROM (`+windowUsageRows("actual_cost", false, false)+`) AS w
+		WHERE w.group_id IS NULL OR w.expires_at IS NULL OR NOT w.assigned
+		   OR (w.card_id=$1::bigint AND (w.amount IS NULL OR w.amount<0
+		       OR w.amount::text IN ('NaN','Infinity','-Infinity'))))`,
+		[]any{&complete}, card.CardID, card.UserID, start, checkEnd); err != nil {
+		return SettledUsageWindow{}, err
+	}
+	if !complete {
+		return SettledUsageWindow{PendingReason: "usage_unverified"}, nil
+	}
+	var id int64
+	err = queryRow(ctx, rt.qu, `INSERT INTO hosting.card_window
+		(card_id, window_kind, starts_at, ends_at, capacity_usd, coverage_status, evidence_ref)
+		VALUES ($1,$2,$3,$4,$5,'verified',$6) ON CONFLICT DO NOTHING RETURNING window_id`,
+		[]any{&id}, card.CardID, string(kind), start, end, *capPtr, evidence)
+	if errors.Is(err, sql.ErrNoRows) {
+		recheck, e2 := rt.WindowAtTime(ctx, card.CardID, kind, at)
+		if e2 == nil && recheck.CoverageStatus == CoverageVerified && recheck.CapacityUSD != nil && *recheck.CapacityUSD > 0 {
+			return SettledUsageWindow{WindowID: recheck.WindowID}, nil
+		}
+		return SettledUsageWindow{PendingReason: "window_changed"}, nil
+	}
+	return SettledUsageWindow{WindowID: id}, err
 }
 
 func lockSettledUsageCard(ctx context.Context, tx *sql.Tx, userID, cardID int64) (Card, error) {

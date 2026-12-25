@@ -85,7 +85,7 @@ func (r *Runtime) ensureFromAttribution(ctx context.Context, card Card, ev Event
 			break
 		}
 		end := start.Add(period)
-		capacity, err := r.CapacityForWindow(ctx, start, ev.WindowKind)
+		capacity, err := r.CapacityForPlanWindow(ctx, card.PlanCode, start, ev.WindowKind)
 		if err != nil {
 			if errors.Is(err, ErrNoPolicy) {
 				res.Pending++
@@ -185,7 +185,7 @@ func (r *Runtime) ensureFromOfficial(ctx context.Context, card Card, ev Event) (
 			return res, nil
 		}
 	}
-	capacity, err := r.CapacityForWindow(ctx, start, ev.WindowKind)
+	capacity, err := r.CapacityForPlanWindow(ctx, card.PlanCode, start, ev.WindowKind)
 	if err != nil {
 		if errors.Is(err, ErrNoPolicy) {
 			res.Pending++

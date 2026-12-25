@@ -25,7 +25,7 @@ func TestHostingObservationCaptureRecordCardPG(t *testing.T) {
 	exec(`INSERT INTO public.account_groups VALUES ($1,$3),($2,$3),($2,$4)`, backup, primary, group, other)
 	// Subscription 900 deliberately does not exist; its ID is carried only
 	// to verify the native settlement, never to determine qualification.
-	scope := RequestWindowScope{UserID: uid, SubscriptionID: 900, GroupID: group}
+	scope := RequestWindowScope{UserID: uid, SubscriptionID: int64Ptr(900), GroupID: group}
 	capture := func(account int64, want RecordIdentityStatus, cardID int64) RequestAdmission {
 		t.Helper()
 		got, status, err := CaptureRecordCard(ctx, db, scope, key, account)

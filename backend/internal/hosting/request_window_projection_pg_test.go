@@ -85,9 +85,9 @@ func TestPreviewRequestWindowsExactScopeAndLockedCapacityPG(t *testing.T) {
 	previewAssign(t, ctx, rt, other, start, seedPreviewUsage(t, db, ctx, scope, 2, start, 100))
 	// Neither an unrelated same-user tuple nor a different tenant poisons
 	// coverage. A concrete mismatch suffices even with a NULL second dimension.
-	previewAssign(t, ctx, rt, card, start, seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, scope.SubscriptionID + 1, scope.GroupID}, 1, start, 100))
-	seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, 0, scope.GroupID + 1}, 1, start, 100)
-	seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, scope.SubscriptionID + 1, 0}, 1, start, 100)
+	previewAssign(t, ctx, rt, card, start, seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, int64Ptr(*scope.SubscriptionID + 1), scope.GroupID}, 1, start, 100))
+	seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, nil, scope.GroupID + 1}, 1, start, 100)
+	seedPreviewUsage(t, db, ctx, RequestWindowScope{card.UserID, int64Ptr(*scope.SubscriptionID + 1), 0}, 1, start, 100)
 	seedPreviewUsage(t, db, ctx, previewFixtureScope(seedUserOnly(t, db, ctx)), 1, start, 100)
 	got := requireWindowPreview(t, ctx, rt, scope, card.CardID, now, RequestWindowBlocked)
 	assertPreviewWindow(t, got.FiveHour, Window5h, start, start.Add(Period5h), 17, 20, 0)
@@ -113,13 +113,13 @@ func TestPreviewRequestWindowsExactScopeAndLockedCapacityPG(t *testing.T) {
 	requireWindowPreview(t, ctx, rt, scope, card.CardID, now, RequestWindowBlocked)
 
 	for _, legacy := range []RequestWindowScope{
-		{card.UserID, 0, scope.GroupID},
+		{card.UserID, nil, scope.GroupID},
 		{card.UserID, scope.SubscriptionID, 0},
 	} {
 		id := seedPreviewUsage(t, db, ctx, legacy, 2, start, 1)
 		previewAssign(t, ctx, rt, other, start, id)
 		assertIncomplete() // assignment doesn't prove either missing native dimension
-		if _, err := db.ExecContext(ctx, `UPDATE public.usage_logs SET subscription_id=$1, group_id=$2 WHERE id=$3`, scope.SubscriptionID, scope.GroupID, id); err != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE public.usage_logs SET subscription_id=$1, group_id=$2 WHERE id=$3`, *scope.SubscriptionID, scope.GroupID, id); err != nil {
 			t.Fatal(err)
 		}
 		requireWindowPreview(t, ctx, rt, scope, card.CardID, now, RequestWindowBlocked)
@@ -212,7 +212,7 @@ func publishPreviewPolicy(t *testing.T, db *sql.DB, ctx context.Context, rt *Run
 }
 
 func previewFixtureScope(userID int64) RequestWindowScope {
-	return RequestWindowScope{UserID: userID, SubscriptionID: 1, GroupID: 1}
+	return RequestWindowScope{UserID: userID, SubscriptionID: int64Ptr(1), GroupID: 1}
 }
 
 func seedPreviewUsage(t *testing.T, db *sql.DB, ctx context.Context, scope RequestWindowScope, keyID int64, at time.Time, cost float64) int64 {
