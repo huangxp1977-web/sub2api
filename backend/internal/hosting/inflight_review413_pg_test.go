@@ -268,9 +268,15 @@ func explainReview413(t *testing.T, db *sql.DB, card Card, scope RequestWindowSc
 		plan := strings.Join(lines, "\n")
 		t.Logf("R413 PLAN %s retired=%v kind=%s\n%s", x.name, retired, kind, plan)
 		if retired && x.name == "candidate" {
-			for _, probe := range []struct{ index, cardKey string }{
-				{"usage_attribution_assigned_admitted_idx", "card_id ="},
-				{"usage_attribution_pending_card_admitted_idx", "split_part("},
+			for _, probe := range []struct {
+				index    string
+				required []string
+			}{
+				// repo.go expands recordEvidenceJoin inline (no custom PG function),
+				// so legacy evidence probes match card_id / split_part in Index Cond.
+				{"usage_attribution_assigned_admitted_idx", []string{"oc", "card_id ="}},
+				{"usage_attribution_assigned_card_usage_at_idx", []string{"oc", "card_id =", "usage_at >=", "usage_at <"}},
+				{"usage_attribution_pending_card_admitted_idx", []string{"oc", "split_part("}},
 			} {
 				found := false
 				for i, line := range lines {
@@ -278,14 +284,23 @@ func explainReview413(t *testing.T, db *sql.DB, card Card, scope RequestWindowSc
 						continue
 					}
 					cond := strings.TrimSpace(lines[i+1])
-					if strings.HasPrefix(cond, "Index Cond:") && strings.Contains(cond, "oc") &&
-						strings.Contains(cond, probe.cardKey) && strings.Contains(cond, "record_evidence_admitted_at(") {
+					if !strings.HasPrefix(cond, "Index Cond:") {
+						continue
+					}
+					matched := true
+					for _, token := range probe.required {
+						if !strings.Contains(cond, token) {
+							matched = false
+							break
+						}
+					}
+					if matched {
 						found = true
 						break
 					}
 				}
 				if !found {
-					t.Fatalf("retired %s lacks a card-and-time index probe on %s", kind, probe.index)
+					t.Fatalf("retired %s lacks expected index probe on %s (want %v)", kind, probe.index, probe.required)
 				}
 			}
 			// The cardinality of this fixture can favor a sequential scan of card.
