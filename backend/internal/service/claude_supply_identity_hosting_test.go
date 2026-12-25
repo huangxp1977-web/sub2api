@@ -81,6 +81,26 @@ func (s *hostingIdentitySlotCacheStub) ReleaseAccountSlot(context.Context, int64
 	return nil
 }
 
+type hostingIdentityFailIfReadUserRepo struct {
+	UserRepository
+	calls atomic.Int64
+}
+
+func (r *hostingIdentityFailIfReadUserRepo) GetByID(context.Context, int64) (*User, error) {
+	r.calls.Add(1)
+	return &User{ID: 10, Balance: 100.0, Status: StatusActive}, nil
+}
+
+type hostingIdentityFailIfReadPlatformQuotaRepo struct {
+	UserPlatformQuotaRepository
+	calls atomic.Int64
+}
+
+func (r *hostingIdentityFailIfReadPlatformQuotaRepo) GetByUserPlatform(context.Context, int64, string) (*UserPlatformQuotaRecord, error) {
+	r.calls.Add(1)
+	return nil, nil
+}
+
 type hostingIdentityFailIfReadBillingRepo struct {
 	UsageBillingRepository
 	readCardCalls atomic.Int64
@@ -464,6 +484,31 @@ func TestNewAutomaticClaudeSupply_HostingGroup_PreservesFrozenCardInRelease(t *t
 				groupRepo.group = &drifted
 				require.ErrorIs(t, selector.customerPolicy(frozenCtx, req, key, user, &drifted), ErrClaudeSupplyCustomerDenied)
 			}
+			groupRepo.group = group
+
+			// Concurrent hosting -> standard migration between ingress and policy re-check:
+			// both fresh DB reads (keyRepo.key.Group and groupRepo.group) return standard
+			// while ingressKey.Group remains hosting. Must deny for identity, svg, and reasoning
+			// without touching balance or user_platform_quota.
+			driftUserRepo := &hostingIdentityFailIfReadUserRepo{}
+			driftQuotaRepo := &hostingIdentityFailIfReadPlatformQuotaRepo{}
+			driftBilling := &BillingCacheService{
+				cfg:                   cfg,
+				userRepo:              driftUserRepo,
+				userPlatformQuotaRepo: driftQuotaRepo,
+			}
+			driftSelector, _ := entry.build(gw, keys, driftBilling, key, nil)
+			require.NotNil(t, driftSelector)
+			driftedGroup := *group
+			driftedGroup.SubscriptionType = SubscriptionTypeStandard
+			driftedKey := *key
+			driftedKey.Group = &driftedGroup
+			keyRepo.key = &driftedKey
+			groupRepo.group = &driftedGroup
+			require.ErrorIs(t, driftSelector.customerPolicy(frozenCtx, req, &driftedKey, user, &driftedGroup), ErrClaudeSupplyCustomerDenied)
+			require.Zero(t, driftUserRepo.calls.Load(), "must not read user balance on hosting -> standard drift")
+			require.Zero(t, driftQuotaRepo.calls.Load(), "must not read user_platform_quota on hosting -> standard drift")
+			keyRepo.key = key
 			groupRepo.group = group
 
 			// Missing AllowedGroups membership must deny even if IsExclusive is false.

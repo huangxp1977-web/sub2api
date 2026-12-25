@@ -79,6 +79,7 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 		group, err := s.groupRepo.GetByIDLite(ctx, req.GroupID)
 		if err != nil || group == nil || group.ID != req.GroupID || !group.IsActive() || group.Platform != PlatformAnthropic ||
 			(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(req.TargetModel)) ||
+			ingressKey.Group == nil || group.SubscriptionType != ingressKey.Group.SubscriptionType ||
 			group.SubscriptionType != key.Group.SubscriptionType ||
 			group.ClaudeCodeOnly || group.RequireOAuthOnly || group.RequirePrivacySet || group.ProfitControlEnabled {
 			return ErrClaudeSupplyCustomerDenied
@@ -88,9 +89,9 @@ func (s *GatewayService) newAutomaticClaudeSupply(keys *APIKeyService, subscript
 				(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(requestedModel))) {
 			return ErrClaudeSupplyCustomerDenied
 		}
-		if purpose == ClaudeSupplySVGPurpose && (ingressKey.Group == nil || group.SubscriptionType != ingressKey.Group.SubscriptionType ||
-			(group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(requestedModel)) ||
-			!key.User.CanBindGroup(group.ID, group.IsExclusive || group.IsHostingType()) && !group.IsSubscriptionType()) {
+		if purpose == ClaudeSupplySVGPurpose &&
+			((group.ModelAllowlistEnabled() && !group.ModelAllowlist.Allows(requestedModel)) ||
+				!key.User.CanBindGroup(group.ID, group.IsExclusive || group.IsHostingType()) && !group.IsSubscriptionType()) {
 			return ErrClaudeSupplyCustomerDenied
 		}
 		key.Group = group
