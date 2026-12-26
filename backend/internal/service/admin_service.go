@@ -2,11 +2,13 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
@@ -144,6 +146,17 @@ type AdminService interface {
 	BatchDeleteRedeemCodes(ctx context.Context, ids []int64) (int64, error)
 	ExpireRedeemCode(ctx context.Context, id int64) (*RedeemCode, error)
 	ResetAccountQuota(ctx context.Context, id int64) error
+
+	// Hosting management (admin)
+	IssueHostingCard(ctx context.Context, input IssueHostingCardInput) (*hosting.Card, error)
+	ListHostingCards(ctx context.Context, userID int64) ([]hosting.CardState, error)
+	PublishHostingPolicy(ctx context.Context, input PublishHostingPolicyInput) (*hosting.PolicyVersion, error)
+	ListHostingPolicies(ctx context.Context) ([]hosting.PolicyVersion, error)
+	ResolveHostingPendingAttribution(ctx context.Context, input ResolveHostingAttributionInput) (*ResolveHostingAttributionResult, error)
+	ConvertGroupToHosting(ctx context.Context, groupID int64, input ConvertGroupToHostingInput) (*ConvertGroupToHostingResult, error)
+	ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*HostingOverviewPage, error)
+	GetHostingUserDetail(ctx context.Context, userID int64) (*HostingUserDetail, error)
+	PreviewHostingCalibration(ctx context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error)
 }
 
 type AdminGroupOperation string
@@ -744,6 +757,8 @@ type adminServiceImpl struct {
 	affiliateService     adminRechargeAffiliateAccruer
 	compositeRouteRepo   CompositeModelRouteRepository
 	compositeResolver    *CompositeRouteResolver
+	hostingRuntime       *hosting.Runtime
+	primaryDB            *sql.DB
 	// B2-③ 保存期无价门禁用：ollama_cloud 账号保存时断言可出站模型名全部可定价。
 	// 生产 wire 注入；直接构造 struct 的单测可为 nil（门禁对 nil 跳过）。
 	billingService        *BillingService

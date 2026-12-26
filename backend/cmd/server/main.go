@@ -54,6 +54,12 @@ func init() {
 }
 
 func main() {
+	// Hosting recovery is an explicit operator invocation. It must be detected
+	// before flag.Parse() and heavy bootstrap.
+	if hasHostingRecoveryArgs(os.Args[1:]) {
+		os.Exit(runHostingRecovery(os.Args[1:]))
+	}
+
 	// Parse command line flags before heavy bootstrap so supervisor capability
 	// probes (-graceful-check) and -version return immediately.
 	setupMode := flag.Bool("setup", false, "Run setup wizard in CLI mode")

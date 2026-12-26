@@ -2,6 +2,8 @@ name: Custom Build (linux/amd64)
 
 on:
   push:
+    branches:
+      - 'upgrade/*'
     tags:
       - 'custom-v*'
   workflow_dispatch:

@@ -15,6 +15,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/ctxkey"
@@ -338,6 +339,58 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 		defer routeTrace.log(c, reqLog, publicModel)
 	}
 
+	// hosting 选卡冻结与卡级在途预占必须在 SVG / 身份 / 推理等防穿帮自动供给之前执行，
+	// 确保所有 hosting 入口均携带冻结的 HostingRequestContext，并在无卡/超额/待核时干净拒单。
+	if apiKey.Group != nil && apiKey.Group.IsHostingType() {
+		if apiKey.GroupID == nil || *apiKey.GroupID != apiKey.Group.ID {
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", streamStarted)
+			return
+		}
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		frozen, decision, err := h.gatewayService.SelectHostingRequestAdmission(c.Request.Context(), subject.UserID, now)
+		if err != nil || !decision.Allowed {
+			status, errType, message, retryAfter := hostingAdmissionErrorDetails(decision, err, now)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.handleStreamingAwareError(c, status, errType, message, streamStarted)
+			return
+		}
+		if decision.FiveHour == nil || decision.SevenDay == nil {
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", streamStarted)
+			return
+		}
+		estimate, _ := h.gatewayService.EstimateInflightReservation(c.Request.Context(), apiKey, tokenInflightEstimate(reqModel, body))
+		cardRes, err := h.billingCacheService.ReserveHostingCardInflight(c.Request.Context(), frozen.CardID(), estimate, decision.FiveHour.RemainingUSD, decision.SevenDay.RemainingUSD)
+		if err != nil {
+			if errors.Is(err, service.ErrHostingQuotaExhausted) {
+				ex5, ex7 := true, true
+				var qErr *service.HostingQuotaExhaustedError
+				if errors.As(err, &qErr) && (qErr.Exhausted5h || qErr.Exhausted7d) {
+					ex5, ex7 = qErr.Exhausted5h, qErr.Exhausted7d
+				}
+				if retryAfter := hostingRetryAfterSeconds(decision, now, ex5, ex7); retryAfter > 0 {
+					c.Header("Retry-After", strconv.Itoa(retryAfter))
+				}
+				h.handleStreamingAwareError(c, http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", streamStarted)
+				return
+			}
+			h.handleStreamingAwareError(c, http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", streamStarted)
+			return
+		}
+		if cardRes != nil {
+			defer cardRes.HandlerDone()
+			c.Request = c.Request.WithContext(service.WithInflightReservation(c.Request.Context(), cardRes))
+		}
+		hc := service.HostingRequestContext{
+			Scope:     hosting.RequestWindowScope{UserID: subject.UserID, SubscriptionID: nil, GroupID: *apiKey.GroupID},
+			Admission: frozen,
+			Decision:  decision,
+			KeyID:     apiKey.ID,
+		}
+		c.Request = c.Request.WithContext(service.WithHostingRequestContext(c.Request.Context(), hc))
+	}
+
 	// SVG uses the normal admission above, but not the ordinary forwarding reservation.
 	if canonical && h.cfg != nil && apiKey.Group != nil && apiKey.Group.Platform == service.PlatformAnthropic && apiKey.GroupID != nil &&
 		!apiKey.Group.ClaudeCodeOnly && !apiKey.Group.RequireOAuthOnly && !apiKey.Group.RequirePrivacySet && !apiKey.Group.ProfitControlEnabled {
@@ -368,8 +421,9 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	}
 
 	identityTrace.reason = "permission_ineligible"
-	// 余额模式在途预留：防止并发请求在预检时看到同一份余额而集体透支。
-	if apiKey.Group == nil || !apiKey.Group.IsSubscriptionType() {
+	// 余额模式在途预留：仅 standard（或未分组）模式预占钱包余额；
+	// subscription 走订阅在途预占；hosting 已在上方完成选卡冻结与卡级在途预占（绝不回退余额或订阅）。
+	if apiKey.Group == nil || apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard {
 		inflightRelease, err := reserveInflightBalance(c, h.billingCacheService, h.gatewayService, apiKey, subscription, tokenInflightEstimate(reqModel, body))
 		if err != nil {
 			reqLog.Info("gateway.inflight_reservation_rejected", zap.Error(err))
@@ -847,7 +901,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 	currentAPIKey := apiKey
 	currentSubscription := subscription
 	var fallbackGroupID *int64
-	if apiKey.Group != nil && !apiKey.Group.IsSubscriptionType() {
+	if apiKey.Group != nil && (apiKey.Group.SubscriptionType == "" || apiKey.Group.SubscriptionType == service.SubscriptionTypeStandard) {
 		fallbackGroupID = apiKey.Group.FallbackGroupIDOnInvalidRequest
 	}
 	fallbackUsed := false
@@ -1545,7 +1599,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 				sessionID := service.ExtractClientSessionID(c)
 				cyberBlocked := service.GetOpsCyberPolicy(c) != nil
 				channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
-				h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
+				parent := c.Request.Context()
+				h.submitUsageRecordTask(parent, service.BindHostingRequestContext(parent, func(ctx context.Context) {
 					if err := h.gatewayService.RecordUsage(ctx, &service.RecordUsageInput{
 						Result:             result,
 						QuotaPlatform:      quotaPlatform,
@@ -1574,7 +1629,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							zap.Int64("account_id", account.ID),
 						).Error("gateway.record_usage_failed", zap.Error(err))
 					}
-				})
+				}))
 			}
 
 			if err != nil {
@@ -1593,7 +1648,7 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 						zap.Any("fallback_group_id", fallbackGroupID),
 						zap.Bool("fallback_used", fallbackUsed),
 					)
-					if !fallbackUsed && fallbackGroupID != nil && *fallbackGroupID > 0 {
+					if allowPromptTooLongFallback(apiKey, currentAPIKey, fallbackUsed, fallbackGroupID) {
 						fallbackGroup, err := h.gatewayService.ResolveGroupByID(c.Request.Context(), *fallbackGroupID)
 						if err != nil {
 							reqLog.Warn("gateway.resolve_fallback_group_failed", zap.Int64("fallback_group_id", *fallbackGroupID), zap.Error(err))
@@ -1601,7 +1656,8 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 							return
 						}
 						if fallbackGroup.Platform != service.PlatformAnthropic ||
-							fallbackGroup.SubscriptionType == service.SubscriptionTypeSubscription ||
+							fallbackGroup.IsSubscriptionType() ||
+							fallbackGroup.IsHostingType() ||
 							fallbackGroup.FallbackGroupIDOnInvalidRequest != nil {
 							reqLog.Warn("gateway.fallback_group_invalid",
 								zap.Int64("fallback_group_id", fallbackGroup.ID),
@@ -2495,6 +2551,27 @@ func (h *GatewayHandler) usageUnrestricted(c *gin.Context, ctx context.Context, 
 		return
 	}
 
+	// 托管模式：不读取 user_subscriptions，也不暴露钱包余额
+	if apiKey.Group != nil && apiKey.Group.IsHostingType() {
+		resp := gin.H{
+			"mode":     "unrestricted",
+			"isValid":  true,
+			"planName": apiKey.Group.Name,
+			"unit":     "USD",
+		}
+		if usageData != nil {
+			resp["usage"] = usageData
+		}
+		if dailyUsage != nil {
+			resp["daily_usage"] = dailyUsage
+		}
+		if modelStats != nil {
+			resp["model_stats"] = modelStats
+		}
+		c.JSON(http.StatusOK, resp)
+		return
+	}
+
 	// 余额模式
 	latestUser, err := h.userService.GetByID(ctx, subject.UserID)
 	if err != nil {
@@ -3197,6 +3274,12 @@ func extractQuotaResetSeconds(err error) int {
 }
 
 func billingErrorDetails(err error) (status int, code, message string, retryAfter int) {
+	if errors.Is(err, service.ErrHostingQuotaExhausted) {
+		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", 0
+	}
+	if errors.Is(err, service.ErrHostingUnavailable) {
+		return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
+	}
 	if errors.Is(err, service.ErrBillingServiceUnavailable) {
 		msg := pkgerrors.Message(err)
 		if msg == "" {
@@ -3240,6 +3323,70 @@ func billingErrorDetails(err error) (status int, code, message string, retryAfte
 		msg = "Billing error"
 	}
 	return http.StatusForbidden, "billing_error", msg, 0
+}
+
+func hasHostingBlockReason(decision hosting.Admission, target hosting.BlockReason) bool {
+	for _, r := range decision.Blocked {
+		if r == target {
+			return true
+		}
+	}
+	return false
+}
+
+func allowPromptTooLongFallback(apiKey, currentAPIKey *service.APIKey, fallbackUsed bool, fallbackGroupID *int64) bool {
+	if fallbackUsed || fallbackGroupID == nil || *fallbackGroupID <= 0 {
+		return false
+	}
+	if (apiKey != nil && apiKey.Group != nil && apiKey.Group.IsHostingType()) ||
+		(currentAPIKey != nil && currentAPIKey.Group != nil && currentAPIKey.Group.IsHostingType()) {
+		return false
+	}
+	return true
+}
+
+func hostingRetryAfterSeconds(decision hosting.Admission, now time.Time, exhausted5h, exhausted7d bool) int {
+	var latest time.Time
+	consider := func(w *hosting.WindowState) {
+		if w == nil || !w.EndsAt.After(now) {
+			return
+		}
+		if latest.IsZero() || w.EndsAt.After(latest) {
+			latest = w.EndsAt
+		}
+	}
+	if exhausted5h {
+		consider(decision.FiveHour)
+	}
+	if exhausted7d {
+		consider(decision.SevenDay)
+	}
+	if latest.IsZero() {
+		return 0
+	}
+	secs := int(math.Ceil(latest.Sub(now).Seconds()))
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func hostingAdmissionErrorDetails(decision hosting.Admission, err error, now time.Time) (status int, errType, message string, retryAfter int) {
+	if err != nil {
+		return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
+	}
+	ex5 := hasHostingBlockReason(decision, hosting.BlockFiveExhausted)
+	ex7 := hasHostingBlockReason(decision, hosting.BlockSevenExhausted)
+	if ex5 || ex7 {
+		return http.StatusTooManyRequests, "rate_limit_error", "Rate limit exceeded. Please retry later.", hostingRetryAfterSeconds(decision, now, ex5, ex7)
+	}
+	if len(decision.PendingReasons) > 0 {
+		return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
+	}
+	if hasHostingBlockReason(decision, hosting.BlockCardNotFound) || hasHostingBlockReason(decision, hosting.BlockExpired) {
+		return http.StatusForbidden, "permission_error", "Access denied. No active plan available.", 0
+	}
+	return http.StatusServiceUnavailable, "api_error", "Service temporarily unavailable. Please retry later.", 0
 }
 
 func (h *GatewayHandler) metadataBridgeEnabled() bool {

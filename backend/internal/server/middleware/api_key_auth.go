@@ -182,11 +182,17 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		ctx = service.WithHeaderOverrideRequestScope(ctx, apiKey.User.ID, apiKey.ID, apiKey.GroupID)
 		c.Request = c.Request.WithContext(ctx)
 		billingInfoRequest := c.Request.URL.Path == "/v1/sub2api/billing"
-		// Async image task polling only reads data that already belongs to the
-		// authenticated key and must remain available after the completed
-		// generation consumes the key's remaining balance.
+		t3UsageLimitsRequest := isT3UsageLimitsRead(c.Request.Method, c.Request.URL.Path)
+		if t3UsageLimitsRequest && (apiKey.Status == service.StatusAPIKeyExpired || apiKey.IsExpired()) {
+			AbortWithError(c, http.StatusForbidden, "API_KEY_EXPIRED", "API key 已过期")
+			return
+		}
+		// Async image task polling and T3 usage-limits reads only inspect data
+		// belonging to the authenticated key and must remain readable when
+		// balance/quota is exhausted.
 		skipBilling := c.Request.URL.Path == "/v1/usage" ||
 			billingInfoRequest ||
+			t3UsageLimitsRequest ||
 			isAsyncImageTaskRead(c.Request.Method, c.Request.URL.Path) ||
 			isStagedFileDelete(c.Request.Method, c.Request.URL.Path)
 
@@ -200,7 +206,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			})
 			c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 			setGroupContext(c, apiKey.Group)
-			if !billingInfoRequest {
+			if !billingInfoRequest && !t3UsageLimitsRequest {
 				_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 			}
 			c.Next()
@@ -211,9 +217,10 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 
 		var subscription *service.UserSubscription
 		isSubscriptionType := apiKey.Group != nil && apiKey.Group.IsSubscriptionType()
+		isHostingType := apiKey.Group != nil && apiKey.Group.IsHostingType()
 
-		// 倍率自省不需要订阅数据；/v1/usage 仍保留原有订阅读取行为。
-		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest {
+		// 倍率自省与 T3 只读额度端点不需要订阅数据；/v1/usage 仍保留原有订阅读取行为。
+		if isSubscriptionType && subscriptionService != nil && !billingInfoRequest && !t3UsageLimitsRequest {
 			sub, subErr := subscriptionService.GetActiveSubscription(
 				c.Request.Context(),
 				apiKey.User.ID,
@@ -275,13 +282,14 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					}
 					return
 				}
+			} else if isSubscriptionType {
+				abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
+				return
+			} else if isHostingType {
+				// 托管模式：准入与双窗控额在请求执行层完成，不查 user_subscriptions 或钱包余额。
 			} else {
-				if isSubscriptionType {
-					abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
-					return
-				}
 				if apiKey.Group != nil && apiKey.Group.SubscriptionType != "" && apiKey.Group.SubscriptionType != service.SubscriptionTypeStandard {
-					AbortWithError(c, 503, "BILLING_SERVICE_ERROR", "Group subscription type is not supported")
+					AbortWithError(c, 503, "BILLING_SERVICE_ERROR", "Group billing mode is unavailable")
 					return
 				}
 				// 非订阅模式：余额检查
@@ -305,7 +313,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 		})
 		c.Set(string(ContextKeyUserRole), apiKey.User.Role)
 		setGroupContext(c, apiKey.Group)
-		if !billingInfoRequest {
+		if !billingInfoRequest && !t3UsageLimitsRequest {
 			_ = apiKeyService.TouchLastUsed(c.Request.Context(), apiKey.ID)
 		}
 
@@ -373,6 +381,10 @@ func isStagedFileDelete(method, path string) bool {
 		return false
 	}
 	return strings.HasPrefix(path, "/v1/files/") || strings.HasPrefix(path, "/files/")
+}
+
+func isT3UsageLimitsRead(method, path string) bool {
+	return method == http.MethodGet && path == "/v1/t3/usage-limits"
 }
 
 // GetAPIKeyFromContext 从上下文中获取API key
@@ -465,6 +477,9 @@ func validateAPIKeyGroupAllowed(apiKey *service.APIKey) bool {
 	group := apiKey.Group
 	if group.IsSubscriptionType() {
 		return true
+	}
+	if group.IsHostingType() {
+		return apiKey.User.CanBindGroup(group.ID, true)
 	}
 	return apiKey.User.CanBindGroup(group.ID, group.IsExclusive)
 }

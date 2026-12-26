@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
@@ -886,6 +887,42 @@ func (s *stubAdminService) CreateShadow(ctx context.Context, parentID int64, opt
 		Credentials:     map[string]any{},
 		Extra:           map[string]any{},
 	}, nil
+}
+
+func (s *stubAdminService) IssueHostingCard(ctx context.Context, input service.IssueHostingCardInput) (*hosting.Card, error) {
+	return &hosting.Card{}, nil
+}
+
+func (s *stubAdminService) ListHostingCards(ctx context.Context, userID int64) ([]hosting.CardState, error) {
+	return []hosting.CardState{}, nil
+}
+
+func (s *stubAdminService) PublishHostingPolicy(ctx context.Context, input service.PublishHostingPolicyInput) (*hosting.PolicyVersion, error) {
+	return &hosting.PolicyVersion{}, nil
+}
+
+func (s *stubAdminService) ListHostingPolicies(ctx context.Context) ([]hosting.PolicyVersion, error) {
+	return []hosting.PolicyVersion{}, nil
+}
+
+func (s *stubAdminService) ResolveHostingPendingAttribution(ctx context.Context, input service.ResolveHostingAttributionInput) (*service.ResolveHostingAttributionResult, error) {
+	return &service.ResolveHostingAttributionResult{}, nil
+}
+
+func (s *stubAdminService) ConvertGroupToHosting(ctx context.Context, groupID int64, input service.ConvertGroupToHostingInput) (*service.ConvertGroupToHostingResult, error) {
+	return &service.ConvertGroupToHostingResult{SubscriptionPreserved: true}, nil
+}
+
+func (s *stubAdminService) ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+	return &service.HostingOverviewPage{Items: []service.HostingOverviewItem{}, Page: page, PageSize: pageSize}, nil
+}
+
+func (s *stubAdminService) GetHostingUserDetail(ctx context.Context, userID int64) (*service.HostingUserDetail, error) {
+	return &service.HostingUserDetail{UserID: userID}, nil
+}
+
+func (s *stubAdminService) PreviewHostingCalibration(ctx context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error) {
+	return []hosting.CalibrationRecommendation{}, nil
 }
 
 // Ensure stub implements interface.

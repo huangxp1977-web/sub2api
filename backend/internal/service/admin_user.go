@@ -131,6 +131,10 @@ func (s *adminServiceImpl) CreateUser(ctx context.Context, input *CreateUserInpu
 		return nil, err
 	}
 
+	if err := s.ensureAtMostOneActiveHostingGroup(ctx, input.AllowedGroups); err != nil {
+		return nil, err
+	}
+
 	user := &User{
 		Email:         input.Email,
 		Username:      input.Username,
@@ -292,6 +296,9 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	}
 
 	if input.AllowedGroups != nil {
+		if err := s.ensureAtMostOneActiveHostingGroup(ctx, *input.AllowedGroups); err != nil {
+			return nil, err
+		}
 		user.AllowedGroups = *input.AllowedGroups
 		fields.AllowedGroups = true
 	}

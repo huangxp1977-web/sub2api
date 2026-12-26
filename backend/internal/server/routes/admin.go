@@ -45,6 +45,9 @@ func RegisterAdminRoutes(
 		// 分组管理
 		registerGroupRoutes(admin, h)
 
+		// 托管运维（发卡/策略/待核归属）
+		registerHostingRoutes(admin, h)
+
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
 		admin.GET("/accounts/:id/claude-supply", h.Admin.Account.ClaudeSupplyStatus(settingService))
@@ -361,6 +364,21 @@ func registerGroupRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		groups.PUT("/:id/rpm-overrides", h.Admin.Group.BatchSetGroupRPMOverrides)
 		groups.DELETE("/:id/rpm-overrides", h.Admin.Group.ClearGroupRPMOverrides)
 		groups.GET("/:id/api-keys", h.Admin.Group.GetGroupAPIKeys)
+		groups.POST("/:id/convert-to-hosting", h.Admin.Hosting.ConvertGroupToHosting)
+	}
+}
+
+func registerHostingRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	hosting := admin.Group("/hosting")
+	{
+		hosting.POST("/cards", h.Admin.Hosting.IssueCard)
+		hosting.GET("/cards", h.Admin.Hosting.ListCards)
+		hosting.POST("/policies", h.Admin.Hosting.PublishPolicy)
+		hosting.GET("/policies", h.Admin.Hosting.ListPolicies)
+		hosting.POST("/attributions/:usage_log_id/resolve", h.Admin.Hosting.ResolvePendingAttribution)
+		hosting.GET("/overview", h.Admin.Hosting.Overview)
+		hosting.GET("/users/:user_id/detail", h.Admin.Hosting.GetUserDetail)
+		hosting.GET("/calibration/preview", h.Admin.Hosting.PreviewCalibration)
 	}
 }
 

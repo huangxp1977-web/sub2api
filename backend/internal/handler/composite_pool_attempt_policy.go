@@ -488,7 +488,7 @@ func (h *GatewayHandler) submitDelegatedOpenAIUsage(c *gin.Context, in delegated
 		ChannelUsageFields: in.ChannelUsageFields,
 		CyberBlocked:       service.GetOpsCyberPolicy(c) != nil,
 	}
-	task := func(ctx context.Context) {
+	task := service.BindHostingRequestContext(c.Request.Context(), func(ctx context.Context) {
 		if err := h.openAIGatewayService.RecordUsage(ctx, input); err != nil {
 			logger.L().With(
 				zap.String("component", in.LogComponent),
@@ -497,7 +497,7 @@ func (h *GatewayHandler) submitDelegatedOpenAIUsage(c *gin.Context, in delegated
 				zap.Int64("account_id", in.Account.ID),
 			).Error("gateway.composite_pool.delegated_record_usage_failed", zap.Error(err))
 		}
-	}
+	})
 	// 与 OpenAI handler 同口径：生图、搜索附加费、语音等不可在溢出时丢弃。
 	if res.ImageCount > 0 || res.VideoCount > 0 || res.SearchCount > 0 || res.WebSearchCalls > 0 || res.AudioUsage != nil {
 		h.submitMandatoryUsageRecordTask(c.Request.Context(), task)

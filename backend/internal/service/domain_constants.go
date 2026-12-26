@@ -208,6 +208,7 @@ const (
 const (
 	SubscriptionTypeStandard     = domain.SubscriptionTypeStandard     // 标准计费模式（按余额扣费）
 	SubscriptionTypeSubscription = domain.SubscriptionTypeSubscription // 订阅模式（按限额控制）
+	SubscriptionTypeHosting      = domain.SubscriptionTypeHosting      // 托管模式（按卡双窗控额）
 )
 
 // Subscription status constants
