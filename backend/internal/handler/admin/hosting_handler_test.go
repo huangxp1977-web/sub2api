@@ -33,10 +33,18 @@ type hostingHandlerAdminStub struct {
 	lastResolveInput *service.ResolveHostingAttributionInput
 	resolveResp      *service.ResolveHostingAttributionResult
 	resolveErr       error
-	lastConvertGID   int64
-	lastConvertInput *service.ConvertGroupToHostingInput
-	convertResp      *service.ConvertGroupToHostingResult
-	convertErr       error
+	lastConvertGID     int64
+	lastConvertInput   *service.ConvertGroupToHostingInput
+	convertResp        *service.ConvertGroupToHostingResult
+	convertErr         error
+	lastOverviewPage   int
+	lastOverviewSize   int
+	lastOverviewSearch string
+	overviewResp       *service.HostingOverviewPage
+	overviewErr        error
+	lastDetailUserID   int64
+	detailResp         *service.HostingUserDetail
+	detailErr          error
 }
 
 func (s *hostingHandlerAdminStub) IssueHostingCard(_ context.Context, input service.IssueHostingCardInput) (*hosting.Card, error) {
@@ -73,6 +81,18 @@ func (s *hostingHandlerAdminStub) ConvertGroupToHosting(_ context.Context, group
 	return s.convertResp, s.convertErr
 }
 
+func (s *hostingHandlerAdminStub) ListHostingOverview(_ context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+	s.lastOverviewPage = page
+	s.lastOverviewSize = pageSize
+	s.lastOverviewSearch = search
+	return s.overviewResp, s.overviewErr
+}
+
+func (s *hostingHandlerAdminStub) GetHostingUserDetail(_ context.Context, userID int64) (*service.HostingUserDetail, error) {
+	s.lastDetailUserID = userID
+	return s.detailResp, s.detailErr
+}
+
 func setupHostingHandlerRouter(svc service.AdminService) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -88,6 +108,8 @@ func setupHostingHandlerRouter(svc service.AdminService) *gin.Engine {
 	admin.POST("/hosting/policies", h.PublishPolicy)
 	admin.GET("/hosting/policies", h.ListPolicies)
 	admin.POST("/hosting/attributions/:usage_log_id/resolve", h.ResolvePendingAttribution)
+	admin.GET("/hosting/overview", h.Overview)
+	admin.GET("/hosting/users/:user_id/detail", h.GetUserDetail)
 	admin.POST("/groups/:id/convert-to-hosting", h.ConvertGroupToHosting)
 	return r
 }
@@ -325,4 +347,53 @@ func TestHostingHandler_ConvertGroupToHosting(t *testing.T) {
 	conflictRec := httptest.NewRecorder()
 	r.ServeHTTP(conflictRec, conflictReq)
 	require.Equal(t, http.StatusConflict, conflictRec.Code)
+}
+
+func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
+	t.Run("overview_parses_pagination_and_search", func(t *testing.T) {
+		stub := &hostingHandlerAdminStub{
+			stubAdminService: newStubAdminService(),
+			overviewResp: &service.HostingOverviewPage{
+				Items:    []service.HostingOverviewItem{{UserID: 19, UserEmail: "alice@example.com"}},
+				Total:    1,
+				Page:     2,
+				PageSize: 15,
+			},
+		}
+		r := setupHostingHandlerRouter(stub)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/overview?page=2&page_size=15&search=alice", nil)
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, 2, stub.lastOverviewPage)
+		require.Equal(t, 15, stub.lastOverviewSize)
+		require.Equal(t, "alice", stub.lastOverviewSearch)
+	})
+
+	t.Run("detail_invalid_user_id_400", func(t *testing.T) {
+		stub := &hostingHandlerAdminStub{stubAdminService: newStubAdminService()}
+		r := setupHostingHandlerRouter(stub)
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/users/0/detail", nil))
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+	})
+
+	t.Run("detail_valid_user_id_200", func(t *testing.T) {
+		stub := &hostingHandlerAdminStub{
+			stubAdminService: newStubAdminService(),
+			detailResp: &service.HostingUserDetail{
+				UserID:    19,
+				UserEmail: "alice@example.com",
+			},
+		}
+		r := setupHostingHandlerRouter(stub)
+
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/users/19/detail", nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, int64(19), stub.lastDetailUserID)
+	})
 }

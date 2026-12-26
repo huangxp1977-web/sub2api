@@ -375,6 +375,8 @@ func registerHostingRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
 		hosting.POST("/policies", h.Admin.Hosting.PublishPolicy)
 		hosting.GET("/policies", h.Admin.Hosting.ListPolicies)
 		hosting.POST("/attributions/:usage_log_id/resolve", h.Admin.Hosting.ResolvePendingAttribution)
+		hosting.GET("/overview", h.Admin.Hosting.Overview)
+		hosting.GET("/users/:user_id/detail", h.Admin.Hosting.GetUserDetail)
 	}
 }
 

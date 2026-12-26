@@ -198,3 +198,41 @@ func (h *HostingHandler) ConvertGroupToHosting(c *gin.Context) {
 		"subscription_preserved": res.SubscriptionPreserved,
 	})
 }
+
+// Overview handles GET /api/v1/admin/hosting/overview?page=1&page_size=20&search=.
+func (h *HostingHandler) Overview(c *gin.Context) {
+	page := 1
+	if raw := strings.TrimSpace(c.Query("page")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			page = parsed
+		}
+	}
+	pageSize := 20
+	if raw := strings.TrimSpace(c.Query("page_size")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			pageSize = parsed
+		}
+	}
+	search := strings.TrimSpace(c.Query("search"))
+	res, err := h.adminService.ListHostingOverview(c.Request.Context(), page, pageSize, search)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, res)
+}
+
+// GetUserDetail handles GET /api/v1/admin/hosting/users/:user_id/detail.
+func (h *HostingHandler) GetUserDetail(c *gin.Context) {
+	userID, err := strconv.ParseInt(strings.TrimSpace(c.Param("user_id")), 10, 64)
+	if err != nil || userID <= 0 {
+		response.BadRequest(c, "Invalid user_id")
+		return
+	}
+	res, err := h.adminService.GetHostingUserDetail(c.Request.Context(), userID)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, res)
+}

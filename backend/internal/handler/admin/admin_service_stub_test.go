@@ -898,5 +898,13 @@ func (s *stubAdminService) ConvertGroupToHosting(ctx context.Context, groupID in
 	return &service.ConvertGroupToHostingResult{SubscriptionPreserved: true}, nil
 }
 
+func (s *stubAdminService) ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+	return &service.HostingOverviewPage{Items: []service.HostingOverviewItem{}, Page: page, PageSize: pageSize}, nil
+}
+
+func (s *stubAdminService) GetHostingUserDetail(ctx context.Context, userID int64) (*service.HostingUserDetail, error) {
+	return &service.HostingUserDetail{UserID: userID}, nil
+}
+
 // Ensure stub implements interface.
 var _ service.AdminService = (*stubAdminService)(nil)
