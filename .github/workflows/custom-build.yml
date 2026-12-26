@@ -83,7 +83,14 @@ jobs:
           cache-dependency-path: backend/go.sum
       - name: Run Go unit tests
         working-directory: backend
-        run: go test -tags=unit -timeout=20m ./...
+        run: |
+          set -o pipefail
+          if ! go test -tags=unit -timeout=20m ./... 2>&1 | tee /tmp/go-unit.log; then
+            grep -E '(--- FAIL:|FAIL\t|Error Trace:|Error:|Messages:)' /tmp/go-unit.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::${line}"
+            done
+            exit 1
+          fi
       - name: Run PostgreSQL integration tests
         working-directory: backend
         env:
