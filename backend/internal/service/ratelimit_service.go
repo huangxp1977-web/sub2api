@@ -2372,8 +2372,8 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
 			slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)
 		}
-		s.recordHostingOfficialUsageSamples(ctx, account, extraUpdates)
 	}
+	s.recordHostingOfficialUsageSamples(ctx, account, headers)
 
 	// 上游已明确回报 7d_oi 用量回落到耗尽线以下（额度重置或窗口滚动）时，
 	// 撤销此前窗口耗尽写入的模型级限流，避免重置卡生效后仍被本地拦到原
@@ -2383,8 +2383,8 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 	}
 }
 
-func (s *RateLimitService) recordHostingOfficialUsageSamples(_ context.Context, account *Account, extraUpdates map[string]any) {
-	if s == nil || account == nil || account.ID <= 0 {
+func (s *RateLimitService) recordHostingOfficialUsageSamples(_ context.Context, account *Account, headers http.Header) {
+	if s == nil || account == nil || account.ID <= 0 || headers == nil {
 		return
 	}
 	s.officialSampleMu.Lock()
@@ -2403,19 +2403,30 @@ func (s *RateLimitService) recordHostingOfficialUsageSamples(_ context.Context, 
 	}
 
 	type windowSpec struct {
-		kind     hosting.WindowKind
-		utilKey  string
-		resetKey string
+		kind        hosting.WindowKind
+		utilHeader  string
+		resetHeader string
 	}
 	specs := []windowSpec{
-		{kind: hosting.Window5h, utilKey: "passive_usage_5h_utilization", resetKey: "passive_usage_5h_reset"},
-		{kind: hosting.Window7d, utilKey: "passive_usage_7d_snapshot_utilization", resetKey: "passive_usage_7d_snapshot_reset"},
+		{kind: hosting.Window5h, utilHeader: "anthropic-ratelimit-unified-5h-utilization", resetHeader: "anthropic-ratelimit-unified-5h-reset"},
+		{kind: hosting.Window7d, utilHeader: "anthropic-ratelimit-unified-7d-utilization", resetHeader: "anthropic-ratelimit-unified-7d-reset"},
 	}
 
 	for _, spec := range specs {
-		util, okU := extraUpdates[spec.utilKey].(float64)
-		resetUnix, okR := extraUpdates[spec.resetKey].(int64)
-		if !okU || !okR || resetUnix <= now.Unix() || math.IsNaN(util) || math.IsInf(util, 0) || util < 0 || util > 2 {
+		utilStr := strings.TrimSpace(headers.Get(spec.utilHeader))
+		resetStr := strings.TrimSpace(headers.Get(spec.resetHeader))
+		if utilStr == "" || resetStr == "" {
+			continue
+		}
+		util, errU := strconv.ParseFloat(utilStr, 64)
+		resetUnix, errR := strconv.ParseInt(resetStr, 10, 64)
+		if errU != nil || errR != nil {
+			continue
+		}
+		if resetUnix > 1e11 {
+			resetUnix = resetUnix / 1000
+		}
+		if resetUnix <= now.Unix() || math.IsNaN(util) || math.IsInf(util, 0) || util < 0 || util > 2 {
 			continue
 		}
 		key := officialSampleDedupeKey{accountID: account.ID, kind: spec.kind, resetUnix: resetUnix}

@@ -104,9 +104,18 @@ jobs:
           TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sub2api_test?sslmode=disable
           HOSTING_PG_TEST_DSN: postgres://postgres:postgres@127.0.0.1:5432/sub2api_test?sslmode=disable
         run: |
-          go test -v -timeout=10m ./migrations/...
-          go test -v -timeout=15m ./internal/hosting/... -run 'Test.*'
-          go test -tags=integration -v -timeout=15m ./internal/repository/... -run 'TestGroupRepoSuite|TestAPIKeyRepo_GroupSelectIncludesPortalKeyHidden|TestGetByKeyForAuthCarriesProfitControlProjection'
+          set -o pipefail
+          run_pg() {
+            if ! "$@" 2>&1 | tee /tmp/go-pg.log; then
+              grep -E '(--- FAIL:|FAIL\t|Error Trace:|Error:|Messages:)' /tmp/go-pg.log | head -n 40 | while IFS= read -r line; do
+                echo "::error::${line}"
+              done
+              exit 1
+            fi
+          }
+          run_pg go test -v -timeout=10m ./migrations/...
+          run_pg go test -v -timeout=15m ./internal/hosting/... -run 'Test.*'
+          run_pg go test -tags=integration -v -timeout=15m ./internal/repository/... -run 'TestGroupRepoSuite|TestAPIKeyRepo_GroupSelectIncludesPortalKeyHidden|TestGetByKeyForAuthCarriesProfitControlProjection'
 
   build-linux-amd64:
     needs: [build-frontend, test-backend]
