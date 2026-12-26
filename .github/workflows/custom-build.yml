@@ -1,0 +1,175 @@
+name: Custom Build (linux/amd64)
+
+on:
+  push:
+    tags:
+      - 'custom-v*'
+  workflow_dispatch:
+    inputs:
+      run_tests:
+        description: 'Run Go unit tests and PostgreSQL integration tests'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish GitHub Pre-release with sub2api-linux-amd64 & SHA256SUMS'
+        required: false
+        type: boolean
+        default: false
+      release_tag:
+        description: 'Release tag name when publish_release=true (default: custom-v<VERSION>-<short-sha>)'
+        required: false
+        type: string
+        default: ''
+
+concurrency:
+  group: custom-build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: Build official embedded frontend
+        working-directory: frontend
+        run: pnpm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend-dist
+          path: backend/internal/web/dist/
+          retention-days: 1
+
+  test-backend:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests == true }}
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.6-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sub2api_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          check-latest: false
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Run Go unit tests
+        working-directory: backend
+        run: go test -tags=unit -timeout=20m ./...
+      - name: Run PostgreSQL integration tests
+        working-directory: backend
+        env:
+          CI: 'true'
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: '5432'
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: sub2api_test
+          DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sub2api_test?sslmode=disable
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/sub2api_test?sslmode=disable
+          HOSTING_PG_TEST_DSN: postgres://postgres:postgres@127.0.0.1:5432/sub2api_test?sslmode=disable
+        run: |
+          go test -v -timeout=10m ./migrations/...
+          go test -v -timeout=15m ./internal/hosting/... -run 'Test.*'
+          go test -tags=integration -v -timeout=15m ./internal/repository/... -run 'TestGroupRepoSuite|TestAPIKeyRepo_GroupSelectIncludesPortalKeyHidden|TestGetByKeyForAuthCarriesProfitControlProjection'
+
+  build-linux-amd64:
+    needs: [build-frontend, test-backend]
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend-dist
+          path: backend/internal/web/dist/
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          check-latest: false
+          cache: true
+          cache-dependency-path: backend/go.sum
+      - name: Build embedded linux/amd64 ELF
+        working-directory: backend
+        run: |
+          VERSION="$(tr -d '[:space:]' < cmd/server/VERSION)"
+          COMMIT="${GITHUB_SHA::12}"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p ../dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -tags embed \
+            -trimpath \
+            -ldflags="-s -w -X main.Version=${VERSION} -X main.Commit=${COMMIT} -X main.Date=${BUILD_DATE}" \
+            -o ../dist/sub2api-linux-amd64 \
+            ./cmd/server
+          chmod +x ../dist/sub2api-linux-amd64
+          ../dist/sub2api-linux-amd64 --version | tee ../dist/version.txt
+          (cd ../dist && sha256sum sub2api-linux-amd64 > SHA256SUMS)
+          cat ../dist/SHA256SUMS
+          {
+            echo "version=${VERSION}"
+            echo "commit=${GITHUB_SHA}"
+            echo "ref=${GITHUB_REF}"
+            echo "date=${BUILD_DATE}"
+          } > ../dist/build-info.txt
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "SHORT_SHA=${COMMIT}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sub2api-linux-amd64-${{ env.VERSION }}-${{ env.SHORT_SHA }}
+          path: |
+            dist/sub2api-linux-amd64
+            dist/SHA256SUMS
+            dist/version.txt
+            dist/build-info.txt
+          retention-days: 14
+      - name: Publish GitHub Pre-release
+        if: ${{ startsWith(github.ref, 'refs/tags/custom-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            TAG="${{ inputs.release_tag }}"
+          else
+            TAG="custom-v${VERSION}-${SHORT_SHA}"
+          fi
+          gh release create "${TAG}" \
+            dist/sub2api-linux-amd64 \
+            dist/SHA256SUMS \
+            dist/version.txt \
+            dist/build-info.txt \
+            --target "${GITHUB_SHA}" \
+            --title "Sub2API ${VERSION} (${TAG})" \
+            --notes-file dist/build-info.txt \
+            --prerelease \
+            --clobber
