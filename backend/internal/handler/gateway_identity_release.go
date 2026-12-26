@@ -219,7 +219,7 @@ func (h *GatewayHandler) handleMessagesClaudeSupply(c *gin.Context, supply *gate
 				logger.L().With(zap.Int64("user_id", input.User.ID), zap.Int64("api_key_id", input.APIKey.ID),
 					zap.Int64("account_id", input.Account.ID)).Error("gateway.claude_supply_record_usage_failed", zap.Error(err))
 			}
-		})
+		}))
 	}
 	type bufferedSVGFrame struct {
 		event   string
