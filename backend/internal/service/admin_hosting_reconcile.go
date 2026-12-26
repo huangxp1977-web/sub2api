@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -86,8 +87,14 @@ WITH hosting_tenants AS (
 					AND g.deleted_at IS NULL
 			)
 		)
-		AND ($1 = '' OR u.email ILIKE '%' || $1 || '%' OR CAST(u.id AS TEXT) = $1)
+		AND ($1 = '' OR u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 )`
+
+var hostingLikeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func escapeHostingLike(q string) string {
+	return "%" + hostingLikeReplacer.Replace(q) + "%"
+}
 
 // ListHostingOverview returns a paginated read-only summary of all hosting tenants.
 func (s *adminServiceImpl) ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*HostingOverviewPage, error) {
@@ -104,13 +111,22 @@ func (s *adminServiceImpl) ListHostingOverview(ctx context.Context, page, pageSi
 		pageSize = 100
 	}
 	q := strings.TrimSpace(search)
+	likePattern := escapeHostingLike(q)
 
 	var total int64
-	if err := s.primaryDB.QueryRowContext(ctx, hostingTenantsCTE+` SELECT COUNT(*) FROM hosting_tenants`, q).Scan(&total); err != nil {
+	if err := s.primaryDB.QueryRowContext(ctx, hostingTenantsCTE+` SELECT COUNT(*) FROM hosting_tenants`, q, likePattern).Scan(&total); err != nil {
 		return nil, fmt.Errorf("count hosting overview tenants: %w", err)
 	}
 
-	offset := (page - 1) * pageSize
+	if total == 0 || (page > 1 && int64(page-1) > math.MaxInt64/int64(pageSize)) || int64(page-1)*int64(pageSize) >= total {
+		return &HostingOverviewPage{
+			Items:    []HostingOverviewItem{},
+			Total:    total,
+			Page:     page,
+			PageSize: pageSize,
+		}, nil
+	}
+	offset := int64(page-1) * int64(pageSize)
 	rows, err := s.primaryDB.QueryContext(ctx, hostingTenantsCTE+`
 SELECT
 	ht.user_id,
@@ -169,7 +185,7 @@ LEFT JOIN LATERAL (
 		AND a.schedulable = true
 ) sc ON true
 ORDER BY ht.user_id ASC
-LIMIT $2 OFFSET $3`, q, pageSize, offset)
+LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list hosting overview: %w", err)
 	}

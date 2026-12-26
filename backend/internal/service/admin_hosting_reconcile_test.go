@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -22,11 +23,11 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
 
 	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM .*hosting_tenants`).
-		WithArgs("").
+		WithArgs("", "%%").
 		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 	mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
-		WithArgs("", 20, 0).
+		WithArgs("", "%%", 20, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"user_id", "user_email", "group_id", "group_name", "group_status",
 			"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -135,4 +136,45 @@ func TestAdminService_GetHostingUserDetail_ReturnsGroupSupplyAccountsCardsAndPen
 	require.Len(t, detail.Pending, 1)
 	require.Equal(t, int64(9001), detail.Pending[0].UsageLogID)
 	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(t *testing.T) {
+	t.Run("escapes_like_wildcards", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{}
+		svc.SetPrimaryDB(db)
+
+		mock.ExpectQuery(`(?s)ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs(`a_b%c\d`, `%a\_b\%c\\d%`).
+			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(0)))
+
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, `a_b%c\d`)
+		require.NoError(t, err)
+		require.Equal(t, int64(0), page.Total)
+		require.Empty(t, page.Items)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("huge_page_does_not_overflow_offset", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{}
+		svc.SetPrimaryDB(db)
+
+		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("", "%%").
+			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(5)))
+
+		// Must short-circuit without executing a negative-OFFSET query.
+		page, err := svc.ListHostingOverview(context.Background(), math.MaxInt, 20, "")
+		require.NoError(t, err)
+		require.Equal(t, int64(5), page.Total)
+		require.Empty(t, page.Items)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

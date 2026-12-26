@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -17,13 +18,23 @@ type stubOfficialSampleRecorder struct {
 	mu      sync.Mutex
 	samples []hosting.OfficialUsageSample
 	err     error
+	blockCh <-chan struct{}
 }
 
 func (s *stubOfficialSampleRecorder) RecordOfficialUsageSample(_ context.Context, sample hosting.OfficialUsageSample) error {
+	if s.blockCh != nil {
+		<-s.blockCh
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.samples = append(s.samples, sample)
 	return s.err
+}
+
+func (s *stubOfficialSampleRecorder) setErr(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.err = err
 }
 
 func (s *stubOfficialSampleRecorder) list() []hosting.OfficialUsageSample {
@@ -67,14 +78,17 @@ func TestRateLimitService_PassiveSampleCaptureIsDedupedAndBestEffort(t *testing.
 
 		// 1st call: records both 5h and 7d
 		svc.samplePassiveUsageFromHeaders(context.Background(), acct, makeHeaders("0.20", "0.10"))
+		svc.waitOfficialSamples()
 		require.Len(t, rec.list(), 2)
 
 		// 2nd call with delta < 0.01 on same reset: deduped (0 new writes)
 		svc.samplePassiveUsageFromHeaders(context.Background(), acct, makeHeaders("0.205", "0.104"))
+		svc.waitOfficialSamples()
 		require.Len(t, rec.list(), 2)
 
 		// 3rd call with delta >= 0.01 on 5h only: records 1 new sample
 		svc.samplePassiveUsageFromHeaders(context.Background(), acct, makeHeaders("0.22", "0.105"))
+		svc.waitOfficialSamples()
 		got := rec.list()
 		require.Len(t, got, 3)
 		require.Equal(t, hosting.Window5h, got[2].WindowKind)
@@ -95,6 +109,7 @@ func TestRateLimitService_PassiveSampleCaptureIsDedupedAndBestEffort(t *testing.
 		}
 		require.NotPanics(t, func() {
 			svc.samplePassiveUsageFromHeaders(context.Background(), acct, makeHeaders("0.30", "0.15"))
+			svc.waitOfficialSamples()
 		})
 		require.Len(t, rec.list(), 2)
 	})
@@ -111,6 +126,74 @@ func TestRateLimitService_PassiveSampleCaptureIsDedupedAndBestEffort(t *testing.
 		} {
 			svc.samplePassiveUsageFromHeaders(context.Background(), acct, makeHeaders("0.40", "0.20"))
 		}
+		svc.waitOfficialSamples()
+		require.Empty(t, rec.list())
+	})
+}
+
+func TestRateLimitService_PassiveSampleCaptureNonBlockingRetriesAndRejectsNaN(t *testing.T) {
+	reset5h := time.Now().UTC().Add(3 * time.Hour).Truncate(time.Second)
+
+	t.Run("non_blocking_when_recorder_stalls", func(t *testing.T) {
+		gate := make(chan struct{})
+		rec := &stubOfficialSampleRecorder{blockCh: gate}
+		svc := NewRateLimitService(&noopExtraAccountRepo{}, nil, nil, nil, nil)
+		svc.SetOfficialUsageSampleRecorder(rec)
+
+		acct := &Account{ID: 301, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "pro"}}
+		h := http.Header{}
+		h.Set("anthropic-ratelimit-unified-5h-utilization", "0.25")
+		h.Set("anthropic-ratelimit-unified-5h-reset", strconv.FormatInt(reset5h.Unix(), 10))
+
+		start := time.Now()
+		svc.samplePassiveUsageFromHeaders(context.Background(), acct, h)
+		elapsed := time.Since(start)
+		require.Less(t, elapsed, 50*time.Millisecond, "hot path must not block on DB sample write")
+
+		close(gate)
+		svc.waitOfficialSamples()
+		require.Len(t, rec.list(), 1)
+	})
+
+	t.Run("transient_error_does_not_poison_dedupe_cache", func(t *testing.T) {
+		rec := &stubOfficialSampleRecorder{err: errors.New("transient db error")}
+		svc := NewRateLimitService(&noopExtraAccountRepo{}, nil, nil, nil, nil)
+		svc.SetOfficialUsageSampleRecorder(rec)
+
+		acct := &Account{ID: 302, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "pro"}}
+		h := http.Header{}
+		h.Set("anthropic-ratelimit-unified-5h-utilization", "0.35")
+		h.Set("anthropic-ratelimit-unified-5h-reset", strconv.FormatInt(reset5h.Unix(), 10))
+
+		svc.samplePassiveUsageFromHeaders(context.Background(), acct, h)
+		svc.waitOfficialSamples()
+		require.Len(t, rec.list(), 1)
+
+		// Recover DB and send identical reading: must retry and succeed!
+		rec.setErr(nil)
+		svc.samplePassiveUsageFromHeaders(context.Background(), acct, h)
+		svc.waitOfficialSamples()
+		require.Len(t, rec.list(), 2)
+
+		// Now that it succeeded, identical reading MUST be deduped.
+		svc.samplePassiveUsageFromHeaders(context.Background(), acct, h)
+		svc.waitOfficialSamples()
+		require.Len(t, rec.list(), 2)
+	})
+
+	t.Run("rejects_nan_and_inf_without_calling_recorder_or_polluting_dedupe", func(t *testing.T) {
+		rec := &stubOfficialSampleRecorder{}
+		svc := NewRateLimitService(&noopExtraAccountRepo{}, nil, nil, nil, nil)
+		svc.SetOfficialUsageSampleRecorder(rec)
+
+		acct := &Account{ID: 303, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "pro"}}
+		svc.recordHostingOfficialUsageSamples(context.Background(), acct, map[string]any{
+			"passive_usage_5h_utilization":          math.NaN(),
+			"passive_usage_5h_reset":                reset5h.Unix(),
+			"passive_usage_7d_snapshot_utilization": math.Inf(1),
+			"passive_usage_7d_snapshot_reset":       reset5h.Unix(),
+		})
+		svc.waitOfficialSamples()
 		require.Empty(t, rec.list())
 	})
 }

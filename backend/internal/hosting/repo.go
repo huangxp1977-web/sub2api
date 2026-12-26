@@ -537,7 +537,7 @@ func (r *Runtime) ListPolicyVersions(ctx context.Context) ([]PolicyVersion, erro
 // optimistic CAS on the settings value: another concurrent publish with a
 // stale read fails and the caller retries. published_at is the DB clock.
 func (r *Runtime) PublishPolicy(ctx context.Context, v PolicyVersion) (PolicyVersion, error) {
-	v.PlanCode = strings.TrimSpace(v.PlanCode)
+	v.PlanCode = strings.ToLower(strings.TrimSpace(v.PlanCode))
 	if v.PlanCode == "" {
 		v.PlanCode = "default"
 	}
@@ -607,7 +607,7 @@ func validPolicyCapacity(v float64) bool {
 func selectBestPolicy(versions []PolicyVersion, planCode string, startsAt, observedAt time.Time) (best *PolicyVersion, matched, ambiguous bool) {
 	for i := range versions {
 		v := &versions[i]
-		if v.PlanCode != planCode || v.EffectiveAt.After(startsAt) {
+		if strings.ToLower(strings.TrimSpace(v.PlanCode)) != planCode || v.EffectiveAt.After(startsAt) {
 			continue
 		}
 		if !observedAt.IsZero() && v.PublishedAt.After(observedAt) {
@@ -631,7 +631,7 @@ func selectBestPolicy(versions []PolicyVersion, planCode string, startsAt, obser
 func resolvePolicyForPlanWindow(versions []PolicyVersion, planCode *string, startsAt, observedAt time.Time) (*PolicyVersion, error) {
 	target := ""
 	if planCode != nil {
-		target = strings.TrimSpace(*planCode)
+		target = strings.ToLower(strings.TrimSpace(*planCode))
 	}
 	var best *PolicyVersion
 	var matched, ambiguous bool

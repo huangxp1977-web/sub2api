@@ -61,23 +61,29 @@ func (in CalibrationInput) normalized() CalibrationInput {
 	if in.LookbackDays > 90 {
 		in.LookbackDays = 90
 	}
-	if in.MinUtilizationDelta <= 0 {
+	if !finiteWindowAmount(in.MinUtilizationDelta) || in.MinUtilizationDelta <= 0 || in.MinUtilizationDelta >= 1 {
 		in.MinUtilizationDelta = 0.15
 	}
 	if in.MinSamples <= 0 {
 		in.MinSamples = 3
 	}
-	if in.Min5hUSD <= 0 {
+	if !finiteWindowAmount(in.Min5hUSD) || in.Min5hUSD <= 0 {
 		in.Min5hUSD = 10
 	}
-	if in.Max5hUSD <= 0 {
+	if !finiteWindowAmount(in.Max5hUSD) || in.Max5hUSD <= 0 {
 		in.Max5hUSD = 150
 	}
-	if in.Min7dUSD <= 0 {
+	if in.Min5hUSD > in.Max5hUSD {
+		in.Min5hUSD, in.Max5hUSD = 10, 150
+	}
+	if !finiteWindowAmount(in.Min7dUSD) || in.Min7dUSD <= 0 {
 		in.Min7dUSD = 60
 	}
-	if in.Max7dUSD <= 0 {
+	if !finiteWindowAmount(in.Max7dUSD) || in.Max7dUSD <= 0 {
 		in.Max7dUSD = 1000
+	}
+	if in.Min7dUSD > in.Max7dUSD {
+		in.Min7dUSD, in.Max7dUSD = 60, 1000
 	}
 	return in
 }

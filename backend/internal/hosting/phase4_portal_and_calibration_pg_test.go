@@ -191,6 +191,30 @@ func TestPhase4PG_PortalCardsReadOnlyTxMaskingAndCumulativeHonesty(t *testing.T)
 	require.Equal(t, hosting.PortalWindowUnknown, cardsPending[0].SevenDay.Status)
 
 	require.NoError(t, roTx.Commit())
+
+	// Case D: Shared hosting group across 2 users -> masked_claude_id MUST be nil
+	// Also calls ReadUserPortalCards directly on *sql.DB (self-managed RepeatableRead READ ONLY snapshot).
+	userSharedA := seedPhase2User(t, ctx, db, "shared-a@example.com", 0)
+	userSharedB := seedPhase2User(t, ctx, db, "shared-b@example.com", 0)
+	groupShared := seedPhase2Group(t, ctx, db, "internal-hosting-shared", service.PlatformAnthropic, service.SubscriptionTypeHosting)
+	_, err = db.ExecContext(ctx, `INSERT INTO public.user_allowed_groups (user_id, group_id) VALUES ($1, $3), ($2, $3)`, userSharedA, userSharedB, groupShared)
+	require.NoError(t, err)
+	var sharedClaudeID int64
+	require.NoError(t, db.QueryRowContext(ctx,
+		`INSERT INTO public.accounts (name, platform, type, credentials, extra, priority, status, schedulable)
+		 VALUES ('shared-claude', 'anthropic', 'oauth', '{"email_address":"shared.claude@example.com"}'::jsonb, '{}'::jsonb, 1, 'active', true)
+		 RETURNING id`).Scan(&sharedClaudeID))
+	_, err = db.ExecContext(ctx, `INSERT INTO public.account_groups (account_id, group_id) VALUES ($1, $2)`, sharedClaudeID, groupShared)
+	require.NoError(t, err)
+	_, err = rt.CreateCard(ctx, hosting.Card{UserID: userSharedA, Ordinal: 1, PlanCode: &plan, EffectiveAt: eff, ExpiresAt: &exp, EvidenceRef: "ev:p4:shA"})
+	require.NoError(t, err)
+	_, err = rt.CreateCard(ctx, hosting.Card{UserID: userSharedB, Ordinal: 1, PlanCode: &plan, EffectiveAt: eff, ExpiresAt: &exp, EvidenceRef: "ev:p4:shB"})
+	require.NoError(t, err)
+
+	cardsSharedA, err := rt.ReadUserPortalCards(ctx, userSharedA, now)
+	require.NoError(t, err)
+	require.Len(t, cardsSharedA, 1)
+	require.Nil(t, cardsSharedA[0].MaskedClaudeID, "shared hosting group must not leak masked Claude email")
 }
 
 func TestPhase4PG_AdminOverviewAndUserDetailReconciliation(t *testing.T) {

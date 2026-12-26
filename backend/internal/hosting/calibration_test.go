@@ -3,6 +3,7 @@ package hosting
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -146,4 +147,75 @@ func TestEstimateDynamicPolicy_FiltersNoisyCappedAndMultiUserSamples(t *testing.
 			t.Fatalf("expected insufficient samples with nil recommendation, got %+v", recs)
 		}
 	})
+}
+
+func TestCalibrationInput_NormalizesNaNInfAndInvertedBounds(t *testing.T) {
+	in := (CalibrationInput{
+		MinUtilizationDelta: math.NaN(),
+		Min5hUSD:            math.Inf(1),
+		Max5hUSD:            math.NaN(),
+		Min7dUSD:            900,
+		Max7dUSD:            100, // inverted
+	}).normalized()
+
+	if in.MinUtilizationDelta != 0.15 {
+		t.Fatalf("NaN MinUtilizationDelta must default to 0.15, got %v", in.MinUtilizationDelta)
+	}
+	if in.Min5hUSD != 10 || in.Max5hUSD != 150 {
+		t.Fatalf("non-finite 5h bounds must default to [10, 150], got [%v, %v]", in.Min5hUSD, in.Max5hUSD)
+	}
+	if in.Min7dUSD != 60 || in.Max7dUSD != 1000 {
+		t.Fatalf("inverted 7d bounds must default to [60, 1000], got [%v, %v]", in.Min7dUSD, in.Max7dUSD)
+	}
+
+	in2 := (CalibrationInput{MinUtilizationDelta: 1.5}).normalized()
+	if in2.MinUtilizationDelta != 0.15 {
+		t.Fatalf("MinUtilizationDelta >= 1 must default to 0.15, got %v", in2.MinUtilizationDelta)
+	}
+}
+
+func TestPublishPolicy_NormalizesPlanCodeCaseAndMatchesCalibration(t *testing.T) {
+	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+
+	// Legacy uppercase stored policy must still match lowercase "pro"
+	versions := []PolicyVersion{{
+		PolicyID: 1, PlanCode: "Pro", Capacity5hUSD: 42, Capacity7dUSD: 250,
+		EffectiveAt: now.Add(-time.Hour), PublishedAt: now.Add(-time.Hour),
+		PublishedBy: "admin", EvidenceRef: "ev:case",
+	}}
+	p := "pro"
+	got, err := resolvePolicyForPlanWindow(versions, &p, now, now)
+	if err != nil {
+		t.Fatalf("resolvePolicyForPlanWindow failed for mixed-case stored policy: %v", err)
+	}
+	if got.Capacity5hUSD != 42 {
+		t.Fatalf("got 5h cap %v, want 42", got.Capacity5hUSD)
+	}
+
+	// PublishPolicy must normalize "  Pro  " -> "pro"
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock.New: %v", err)
+	}
+	defer db.Close()
+
+	mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+		WithArgs(settingsKey).
+		WillReturnRows(sqlmock.NewRows([]string{"value"}))
+	mock.ExpectQuery(`SELECT transaction_timestamp\(\)`).
+		WillReturnRows(sqlmock.NewRows([]string{"transaction_timestamp"}).AddRow(now))
+	mock.ExpectExec(`INSERT INTO public\.settings`).
+		WithArgs(settingsKey, sqlmock.AnyArg(), now).
+		WillReturnResult(sqlmock.NewResult(1, 1))
+
+	pub, err := NewRuntime(db).PublishPolicy(context.Background(), PolicyVersion{
+		PlanCode: "  Pro  ", Capacity5hUSD: 45, Capacity7dUSD: 260,
+		EffectiveAt: now, PublishedBy: "admin", EvidenceRef: "ev:norm",
+	})
+	if err != nil {
+		t.Fatalf("PublishPolicy error: %v", err)
+	}
+	if pub.PlanCode != "pro" {
+		t.Fatalf("PublishPolicy PlanCode = %q, want %q", pub.PlanCode, "pro")
+	}
 }

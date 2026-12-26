@@ -2,6 +2,7 @@ package hosting
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -85,6 +86,25 @@ func (r *Runtime) ReadUserPortalCards(ctx context.Context, userID int64, now tim
 	}
 	now = now.UTC().Truncate(time.Microsecond)
 
+	if db, ok := r.qu.(requestAdmissionDB); ok && db != (*sql.DB)(nil) {
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+		if err != nil {
+			return nil, fmt.Errorf("hosting portal cards: begin read-only snapshot: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		out, err := NewRuntime(tx).readUserPortalCards(ctx, userID, now)
+		if err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, fmt.Errorf("hosting portal cards: finish read-only snapshot: %w", err)
+		}
+		return out, nil
+	}
+	return r.readUserPortalCards(ctx, userID, now)
+}
+
+func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now time.Time) ([]PortalCard, error) {
 	cards, err := r.ListCards(ctx, userID)
 	if err != nil {
 		return nil, err
@@ -196,6 +216,7 @@ func (r *Runtime) singleExclusiveClaudeEmail(ctx context.Context, userID int64) 
 			AND a.platform = 'anthropic'
 			AND a.type IN ('oauth', 'setup-token')
 			AND (SELECT COUNT(*) FROM public.account_groups ag2 WHERE ag2.account_id = a.id) = 1
+			AND (SELECT COUNT(*) FROM public.user_allowed_groups uag2 WHERE uag2.group_id = g.id) = 1
 		LIMIT 2`, userID)
 	if err != nil {
 		return "", err
