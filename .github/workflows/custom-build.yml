@@ -181,13 +181,23 @@ jobs:
           else
             TAG="custom-v${VERSION}-${SHORT_SHA}"
           fi
-          gh release create "${TAG}" \
-            dist/sub2api-linux-amd64 \
-            dist/SHA256SUMS \
-            dist/version.txt \
-            dist/build-info.txt \
-            --target "${GITHUB_SHA}" \
-            --title "Sub2API ${VERSION} (${TAG})" \
-            --notes-file dist/build-info.txt \
-            --prerelease \
-            --clobber
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/sub2api-linux-amd64.tar.gz \
+              dist/sub2api-linux-amd64 \
+              dist/SHA256SUMS \
+              dist/version.txt \
+              dist/build-info.txt \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              dist/sub2api-linux-amd64.tar.gz \
+              dist/sub2api-linux-amd64 \
+              dist/SHA256SUMS \
+              dist/version.txt \
+              dist/build-info.txt \
+              --target "${GITHUB_SHA}" \
+              --title "Sub2API ${VERSION} (${TAG})" \
+              --notes-file dist/build-info.txt \
+              --prerelease
+          fi
