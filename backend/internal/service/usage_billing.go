@@ -229,14 +229,6 @@ func buildBatchImageBalanceHoldFingerprint(c *BatchImageBalanceHoldCommand) stri
 	if payloadHash := strings.TrimSpace(c.RequestPayloadHash); payloadHash != "" {
 		raw += "|" + payloadHash
 	}
-	if c.BillingType == BillingTypeHosting {
-		raw += fmt.Sprintf("|hosting:%d:%d:%d:%d",
-			c.HostingScope.UserID,
-			c.HostingScope.GroupID,
-			c.HostingAdmission.CardID(),
-			c.HostingAdmission.AdmittedAt().UnixNano(),
-		)
-	}
 	sum := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(sum[:])
 }
