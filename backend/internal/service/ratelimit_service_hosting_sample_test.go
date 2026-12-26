@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"math"
 	"net/http"
 	"strconv"
 	"sync"
@@ -187,12 +186,12 @@ func TestRateLimitService_PassiveSampleCaptureNonBlockingRetriesAndRejectsNaN(t 
 		svc.SetOfficialUsageSampleRecorder(rec)
 
 		acct := &Account{ID: 303, Platform: PlatformAnthropic, Type: AccountTypeOAuth, Credentials: map[string]any{"plan_type": "pro"}}
-		svc.recordHostingOfficialUsageSamples(context.Background(), acct, map[string]any{
-			"passive_usage_5h_utilization":          math.NaN(),
-			"passive_usage_5h_reset":                reset5h.Unix(),
-			"passive_usage_7d_snapshot_utilization": math.Inf(1),
-			"passive_usage_7d_snapshot_reset":       reset5h.Unix(),
-		})
+		h := http.Header{}
+		h.Set("anthropic-ratelimit-unified-5h-utilization", "NaN")
+		h.Set("anthropic-ratelimit-unified-5h-reset", strconv.FormatInt(reset5h.Unix(), 10))
+		h.Set("anthropic-ratelimit-unified-7d-utilization", "+Inf")
+		h.Set("anthropic-ratelimit-unified-7d-reset", strconv.FormatInt(reset5h.Unix(), 10))
+		svc.recordHostingOfficialUsageSamples(context.Background(), acct, h)
 		svc.waitOfficialSamples()
 		require.Empty(t, rec.list())
 	})
