@@ -1730,6 +1730,57 @@ func TestOpenAIWSTurnBillingModelPreservesImagePricingModel(t *testing.T) {
 	}
 }
 
+func TestOpenAIWSTurnBillingModelDefaultsToRequestedModel(t *testing.T) {
+	tests := []struct {
+		name             string
+		mapping          service.ChannelMappingResult
+		requestedModel   string
+		upstreamModel    string
+		wantBillingModel string
+	}{
+		{
+			name:             "no channel defaults text turn to requested model",
+			mapping:          service.ChannelMappingResult{},
+			requestedModel:   "claude-opus-5-5",
+			upstreamModel:    "gpt-6.2-sol",
+			wantBillingModel: "claude-opus-5-5",
+		},
+		{
+			name: "unmapped channel_mapped defaults text turn to requested model",
+			mapping: service.ChannelMappingResult{
+				MappedModel:        "claude-opus-5-5",
+				BillingModelSource: service.BillingModelSourceChannelMapped,
+			},
+			requestedModel:   "claude-opus-5-5",
+			upstreamModel:    "gpt-6.2-sol",
+			wantBillingModel: "claude-opus-5-5",
+		},
+		{
+			name:             "empty requested model falls back to upstream model",
+			mapping:          service.ChannelMappingResult{},
+			requestedModel:   "",
+			upstreamModel:    "gpt-6.2-sol",
+			wantBillingModel: "gpt-6.2-sol",
+		},
+		{
+			name: "explicit upstream source uses upstream model",
+			mapping: service.ChannelMappingResult{
+				BillingModelSource: service.BillingModelSourceUpstream,
+			},
+			requestedModel:   "claude-opus-5-5",
+			upstreamModel:    "gpt-6.2-sol",
+			wantBillingModel: "gpt-6.2-sol",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := &service.OpenAIForwardResult{}
+			require.Equal(t, tt.wantBillingModel, openAIWSTurnBillingModel(result, tt.mapping, tt.requestedModel, tt.upstreamModel))
+		})
+	}
+}
+
 func TestOpenAIAccountScheduleModelUsesActualOrSharedResolver(t *testing.T) {
 	account := &service.Account{
 		Platform: service.PlatformOpenAI,

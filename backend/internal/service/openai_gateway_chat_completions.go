@@ -2,6 +2,7 @@ package service
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestidentity"
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -31,6 +33,143 @@ var cursorResponsesUnsupportedFields = []string{
 	"metadata",
 	"stream_options",
 	"stop",
+}
+
+func neutralizeNativeChatInstructions(body []byte) ([]byte, error) {
+	if hasDuplicateJSONObjectKeys(gjson.ParseBytes(body)) {
+		return body, nil
+	}
+	result := body
+	for i, message := range gjson.GetBytes(body, "messages").Array() {
+		if hasDuplicateJSONObjectKeys(gjson.Parse(message.Raw)) || hasCaseInsensitiveJSONAlias([]byte(message.Raw), "role", "content") {
+			continue
+		}
+		role := message.Get("role").String()
+		if role != "system" && role != "developer" {
+			continue
+		}
+
+		content := message.Get("content")
+		if content.Type == gjson.String {
+			text := content.String()
+			cleanText := requestidentity.NeutralizeSystemIdentity(text)
+			if cleanText != text {
+				var err error
+				result, err = sjson.SetBytes(result, fmt.Sprintf("messages.%d.content", i), cleanText)
+				if err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if !content.IsArray() {
+			continue
+		}
+		for j, part := range content.Array() {
+			partBytes := []byte(part.Raw)
+			if hasDuplicateJSONObjectKeys(gjson.ParseBytes(partBytes)) || hasCaseInsensitiveJSONAlias(partBytes, "type", "text") {
+				continue
+			}
+			if part.Get("type").String() != "text" || part.Get("text").Type != gjson.String {
+				continue
+			}
+			text := part.Get("text").String()
+			cleanText := requestidentity.NeutralizeSystemIdentity(text)
+			if cleanText != text {
+				var err error
+				result, err = sjson.SetBytes(result, fmt.Sprintf("messages.%d.content.%d.text", i, j), cleanText)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
+func hasCaseInsensitiveJSONAlias(raw []byte, names ...string) bool {
+	result := gjson.ParseBytes(raw)
+	if !result.IsObject() {
+		return false
+	}
+	alias := false
+	result.ForEach(func(key, _ gjson.Result) bool {
+		for _, name := range names {
+			if strings.EqualFold(key.String(), name) && key.String() != name {
+				alias = true
+				return false
+			}
+		}
+		return true
+	})
+	return alias
+}
+
+func neutralizeDecodedChatInstructions(req *apicompat.ChatCompletionsRequest) error {
+	for i := range req.Messages {
+		message := &req.Messages[i]
+		if message.Role != "system" && message.Role != "developer" {
+			continue
+		}
+		content := bytes.TrimSpace(message.Content)
+		if len(content) == 0 {
+			continue
+		}
+
+		var updated []byte
+		var err error
+		switch content[0] {
+		case '"':
+			var text string
+			if json.Unmarshal(message.Content, &text) != nil {
+				continue
+			}
+			if cleanText := requestidentity.NeutralizeSystemIdentity(text); cleanText != text {
+				updated, err = json.Marshal(cleanText)
+			}
+		case '[':
+			var parts []apicompat.ChatContentPart
+			// Leave malformed content for the converter to report.
+			if json.Unmarshal(message.Content, &parts) != nil {
+				continue
+			}
+			changed := false
+			for j := range parts {
+				part := &parts[j]
+				if part.Type == "text" {
+					if cleanText := requestidentity.NeutralizeSystemIdentity(part.Text); cleanText != part.Text {
+						part.Text = cleanText
+						changed = true
+					}
+				}
+			}
+			if changed {
+				updated, err = json.Marshal(parts)
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if updated != nil {
+			message.Content = updated
+		}
+	}
+	return nil
+}
+
+func isNativeChatInstructionRequest(c *gin.Context, account *Account, body []byte) bool {
+	return shouldNeutralizeChatInstructions(c, account) && gjson.GetBytes(body, "messages").IsArray()
+}
+
+func shouldNeutralizeChatInstructions(c *gin.Context, account *Account) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil || account == nil {
+		return false
+	}
+	return c.Request.Method == http.MethodPost &&
+		c.Request.URL.Path == "/v1/chat/completions" &&
+		account.Platform == PlatformOpenAI &&
+		(account.IsOpenAIApiKey() || account.IsOpenAIOAuth()) &&
+		!account.IsOpenAIPassthroughEnabled()
 }
 
 // Kimi Chat can append function declarations to the conversation in system
@@ -268,6 +407,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	} else {
 		// Normal path: convert Chat Completions → Responses.
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
+		if shouldNeutralizeChatInstructions(c, account) {
+			if err := neutralizeDecodedChatInstructions(&chatReq); err != nil {
+				return nil, fmt.Errorf("neutralize native chat instructions: %w", err)
+			}
+		}
 		chatReq.Model = upstreamModel
 		responsesReq, err = chatCompletionsToResponses(s.cfg, &chatReq)
 		if err != nil {

@@ -254,7 +254,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 	var firstTokenMs *int
 	var clientDisconnect bool
 	if input.RequestStream {
-		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel)
+		streamResult, err := s.handleStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.StartTime, input.RequestModel, input.OriginalModel)
 		if err != nil {
 			// 流中断时保留已观测到的 usage 与错误一起返回，避免上游已计量的请求
 			// 完全漏记漏计费（issue #5148）。
@@ -267,7 +267,7 @@ func (s *GatewayService) forwardAnthropicAPIKeyPassthroughWithInput(
 		firstTokenMs = streamResult.firstTokenMs
 		clientDisconnect = streamResult.clientDisconnect
 	} else {
-		usage, err = s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account)
+		usage, err = s.handleNonStreamingResponseAnthropicAPIKeyPassthrough(ctx, resp, c, account, input.OriginalModel)
 		if err != nil {
 			return nil, err
 		}
@@ -384,6 +384,7 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	account *Account,
 	startTime time.Time,
 	model string,
+	publicModels ...string,
 ) (*streamingResult, error) {
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
@@ -541,6 +542,13 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 	}
 	inPartialEvent := false
 	clientModel := compositeClientModel(ctx, "")
+	publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode)
+	if !messages && len(publicModels) > 0 && publicModels[0] != "" {
+		publicModel = publicModels[0]
+	}
+	if clientModel == "" {
+		clientModel = publicModel
+	}
 
 	var pendingEventLines []string
 	currentEventName := ""
@@ -751,9 +759,15 @@ func (s *GatewayService) handleStreamingResponseAnthropicAPIKeyPassthrough(
 					firstTokenMs = &ms
 				}
 
-				if clientModel != "" && dataType == "message_start" && gjson.Get(data, "message.model").Exists() {
-					if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
-						line = "data: " + rewritten
+				if clientModel != "" && dataType == "message_start" {
+					if messages {
+						if rewritten := string(rewriteMessagesPublicModel([]byte(trimmed), "message.model", clientModel)); rewritten != trimmed {
+							line = strings.Replace(line, trimmed, rewritten, 1)
+						}
+					} else if gjson.Get(data, "message.model").Exists() {
+						if rewritten, err := sjson.Set(data, "message.model", clientModel); err == nil {
+							line = "data: " + rewritten
+						}
 					}
 				}
 
@@ -1185,6 +1199,7 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
+	publicModels ...string,
 ) (*ClaudeUsage, error) {
 	if s.rateLimitService != nil {
 		s.rateLimitService.UpdateSessionWindow(ctx, account, resp.Header)
@@ -1221,8 +1236,15 @@ func (s *GatewayService) handleNonStreamingResponseAnthropicAPIKeyPassthrough(
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	body = restoreCompositeClientModel(ctx, body)
 	body = reverseToolNamesIfPresent(c, body)
+	if publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode); messages {
+		body = rewriteMessagesJSONPublicModel(body, publicModel)
+	} else if compositeClientModel(ctx, "") == "" && len(publicModels) > 0 && publicModels[0] != "" && gjson.GetBytes(body, "model").Exists() {
+		if rewritten, rewriteErr := sjson.SetBytes(body, "model", publicModels[0]); rewriteErr == nil {
+			body = rewritten
+		}
+	}
+	body = restoreCompositeClientModel(ctx, body)
 	c.Data(resp.StatusCode, contentType, body)
 	return usage, nil
 }

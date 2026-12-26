@@ -104,6 +104,25 @@ func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) 
 	}
 }
 
+func TestLockAndMergeAccountExtraDoesNotUndoConcurrentMessagesPause(t *testing.T) {
+	const flag = "openai_anthropic_messages_enabled"
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
+	t.Cleanup(func() { _ = client.Close() })
+	mock.ExpectQuery(`(?s)SELECT.*FOR NO KEY UPDATE`).
+		WillReturnRows(sqlmock.NewRows([]string{"identity", "ollama_group", "proxy", "enabled", "rate", "snapshot", "session", "auto", "ollama_snapshot", "opencode", "opencode_auto", "opencode_snapshot", "grok", "metadata", "group_sync"}).
+			AddRow(true, false, true, nil, nil, nil, nil, nil, nil, false, nil, nil, nil, nil, nil))
+	mock.ExpectQuery(`SELECT extra.*openai_anthropic_messages_enabled.*FROM accounts`).
+		WithArgs(int64(27)).WillReturnRows(sqlmock.NewRows([]string{"bridge"}).AddRow([]byte(`false`)))
+	account := &service.Account{ID: 27, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, Extra: map[string]any{flag: true, "other": true}}
+	got, err := lockAndMergeAccountProbeExtra(context.Background(), client, account, service.AccountBillingSettingsUpdate{PreserveOpenAIAnthropicMessages: true})
+	require.NoError(t, err)
+	require.Equal(t, false, got[flag])
+	require.Equal(t, true, got["other"])
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func probeBoolPtr(value bool) *bool {
 	return &value
 }

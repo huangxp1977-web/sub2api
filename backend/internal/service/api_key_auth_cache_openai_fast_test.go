@@ -60,3 +60,16 @@ func TestAPIKeyAuthSnapshotGroupForceOpenAIUltrafastRoundtrip(t *testing.T) {
 	require.True(t, materialized.Group.ForceOpenAIUltrafast)
 	require.False(t, materialized.Group.ForceOpenAIFast)
 }
+
+func TestAPIKeyAuthSnapshotOAuthOnlyRoundtrip(t *testing.T) {
+	svc := &APIKeyService{}
+	key := &APIKey{ID: 1, UserID: 1, User: &User{ID: 1}, Group: &Group{ID: 2, Platform: PlatformAnthropic, RequireOAuthOnly: true}}
+	payload, err := json.Marshal(&APIKeyAuthCacheEntry{Snapshot: svc.snapshotFromAPIKey(context.Background(), key)})
+	require.NoError(t, err)
+	var cached APIKeyAuthCacheEntry
+	require.NoError(t, json.Unmarshal(payload, &cached))
+	stored, used, err := svc.applyAuthCacheEntry("fixture", &cached)
+	require.NoError(t, err)
+	require.True(t, used)
+	require.True(t, stored.Group.RequireOAuthOnly)
+}

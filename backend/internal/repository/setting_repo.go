@@ -5,7 +5,10 @@ import (
 	"errors"
 	"time"
 
+	entsql "entgo.io/ent/dialect/sql"
 	"github.com/Wei-Shaw/sub2api/ent"
+	"github.com/Wei-Shaw/sub2api/ent/account"
+	"github.com/Wei-Shaw/sub2api/ent/proxy"
 	"github.com/Wei-Shaw/sub2api/ent/setting"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
@@ -94,6 +97,73 @@ func (r *settingRepository) ReplaceExistingAdminAPIKey(ctx context.Context, valu
 		return false, err
 	}
 	return n == 1, nil
+}
+
+// CompareAndSetClaudeSupply never creates a record or overwrites a concurrent change.
+func (r *settingRepository) CompareAndSetClaudeSupply(ctx context.Context, snapshot *service.Account, key, expected, next string) (bool, error) {
+	return r.writeClaudeSupply(ctx, snapshot, key, &expected, next)
+}
+
+// CreateClaudeSupply checks the same account/proxy snapshot, but can only insert.
+func (r *settingRepository) CreateClaudeSupply(ctx context.Context, snapshot *service.Account, key, next string) (bool, error) {
+	return r.writeClaudeSupply(ctx, snapshot, key, nil, next)
+}
+
+func (r *settingRepository) writeClaudeSupply(ctx context.Context, snapshot *service.Account, key string, expected *string, next string) (bool, error) {
+	tx, err := r.client.Tx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	c := tx.Client()
+	// Proxy updates and expiry sweeps acquire the proxy before its accounts.
+	// Use the reviewed proxy ID first, then recheck the account under its lock.
+	if snapshot.ProxyID != nil {
+		if snapshot.Proxy == nil || snapshot.Proxy.ID != *snapshot.ProxyID {
+			return false, nil
+		}
+		// Do not block the KEY SHARE lock taken by the account's foreign key
+		// when a concurrent failover moves it back to this proxy.
+		p, err := c.Proxy.Query().Where(proxy.IDEQ(*snapshot.ProxyID), proxy.DeletedAtIsNil()).ForUpdate(func(opts *entsql.LockOptions) {
+			opts.Strength = entsql.LockNoKeyUpdate
+		}).Only(ctx)
+		if ent.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if !p.UpdatedAt.Equal(snapshot.Proxy.UpdatedAt) {
+			return false, nil
+		}
+	}
+	row, err := c.Account.Query().Where(account.IDEQ(snapshot.ID), account.DeletedAtIsNil()).ForUpdate().Only(ctx)
+	if ent.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !row.UpdatedAt.Equal(snapshot.UpdatedAt) || (row.ProxyID == nil) != (snapshot.ProxyID == nil) ||
+		(row.ProxyID != nil && *row.ProxyID != *snapshot.ProxyID) {
+		return false, nil
+	}
+	if expected == nil {
+		err := c.Setting.Create().SetKey(key).SetValue(next).Exec(ctx)
+		if ent.IsConstraintError(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return true, tx.Commit()
+	}
+	n, err := c.Setting.Update().Where(setting.KeyEQ(key), setting.ValueEQ(*expected)).
+		SetValue(next).SetUpdatedAt(time.Now()).Save(ctx)
+	if err != nil || n != 1 {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 func (r *settingRepository) GetMultiple(ctx context.Context, keys []string) (map[string]string, error) {

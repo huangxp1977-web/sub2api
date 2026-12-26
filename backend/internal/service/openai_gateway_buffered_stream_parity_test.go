@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -277,6 +278,9 @@ func TestBufferedCompat_MatchesStreamingPathOnRealStreamShapes(t *testing.T) {
 		bufferedParityReasoning(4, "rs_3", "REASON_THREE_PLACEHOLDER", "ENC_PLACEHOLDER_3"),
 		bufferedParityFunctionCall(5))
 
+	enc1 := apicompat.EncodeResponsesReasoningSignature("openai", "ENC_PLACEHOLDER_1")
+	enc2 := apicompat.EncodeResponsesReasoningSignature("openai", "ENC_PLACEHOLDER_2")
+	enc3 := apicompat.EncodeResponsesReasoningSignature("openai", "ENC_PLACEHOLDER_3")
 	cases := []struct {
 		name         string
 		sse          string
@@ -287,7 +291,7 @@ func TestBufferedCompat_MatchesStreamingPathOnRealStreamShapes(t *testing.T) {
 			name: "reasoning and message, filled terminal",
 			sse:  reasoningThenMessage(filledTerminal),
 			wantMessages: []string{
-				`thinking "REASON_TEXT_PLACEHOLDER" signature="ENC_PLACEHOLDER_1"`,
+				fmt.Sprintf(`thinking "REASON_TEXT_PLACEHOLDER" signature=%q`, enc1),
 				`text "ANSWER_PLACEHOLDER"`,
 			},
 			wantChat: bufferedParityChatSummary("REASON_TEXT_PLACEHOLDER", "ANSWER_PLACEHOLDER", nil, "stop"),
@@ -296,7 +300,7 @@ func TestBufferedCompat_MatchesStreamingPathOnRealStreamShapes(t *testing.T) {
 			name: "reasoning and message, empty terminal",
 			sse:  reasoningThenMessage(`[]`),
 			wantMessages: []string{
-				`thinking "REASON_TEXT_PLACEHOLDER" signature="ENC_PLACEHOLDER_1"`,
+				fmt.Sprintf(`thinking "REASON_TEXT_PLACEHOLDER" signature=%q`, enc1),
 				`text "ANSWER_PLACEHOLDER"`,
 			},
 			wantChat: bufferedParityChatSummary("REASON_TEXT_PLACEHOLDER", "ANSWER_PLACEHOLDER", nil, "stop"),
@@ -304,26 +308,26 @@ func TestBufferedCompat_MatchesStreamingPathOnRealStreamShapes(t *testing.T) {
 		{
 			name:         "signature only reasoning and empty message, filled terminal",
 			sse:          signatureOnlyThenEmptyMessage(signatureOnlyTerminal),
-			wantMessages: []string{`thinking "" signature="ENC_PLACEHOLDER_1"`},
+			wantMessages: []string{fmt.Sprintf(`thinking "" signature=%q`, enc1)},
 			wantChat:     bufferedParityChatSummary("", "", nil, "stop"),
 		},
 		{
 			name:         "signature only reasoning and empty message, empty terminal",
 			sse:          signatureOnlyThenEmptyMessage(`[]`),
-			wantMessages: []string{`thinking "" signature="ENC_PLACEHOLDER_1"`},
+			wantMessages: []string{fmt.Sprintf(`thinking "" signature=%q`, enc1)},
 			wantChat:     bufferedParityChatSummary("", "", nil, "stop"),
 		},
 		{
 			name: "web search turn with a client tool, empty terminal",
 			sse:  webSearchTurn,
 			wantMessages: []string{
-				`thinking "REASON_ONE_PLACEHOLDER" signature="ENC_PLACEHOLDER_1"`,
+				fmt.Sprintf(`thinking "REASON_ONE_PLACEHOLDER" signature=%q`, enc1),
 				`server_tool_use srvtoolu_ws_1 {"query":"QUERY_ONE_PLACEHOLDER"}`,
 				`web_search_tool_result srvtoolu_ws_1`,
-				`thinking "REASON_TWO_PLACEHOLDER" signature="ENC_PLACEHOLDER_2"`,
+				fmt.Sprintf(`thinking "REASON_TWO_PLACEHOLDER" signature=%q`, enc2),
 				`server_tool_use srvtoolu_ws_2 {"query":"QUERY_TWO_PLACEHOLDER"}`,
 				`web_search_tool_result srvtoolu_ws_2`,
-				`thinking "REASON_THREE_PLACEHOLDER" signature="ENC_PLACEHOLDER_3"`,
+				fmt.Sprintf(`thinking "REASON_THREE_PLACEHOLDER" signature=%q`, enc3),
 				`tool_use call_c record_version {"version":"1.25"}`,
 			},
 			wantChat: bufferedParityChatSummary("REASON_ONE_PLACEHOLDERREASON_TWO_PLACEHOLDERREASON_THREE_PLACEHOLDER", "", []string{`call_c record_version {"version":"1.25"}`}, "tool_calls"),

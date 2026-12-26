@@ -252,6 +252,50 @@ func (usage OpenAIUsage) billingUsageTokens() UsageTokens {
 	return tokens
 }
 
+// resolveOpenAIRecordUsageBillingModel resolves the concrete and primary billing
+// models for OpenAI gateway usage settlement.
+// Default (no channel / unmapped channel_mapped) bills by the client-requested
+// model (result.Model), matching Anthropic/Gemini/Antigravity. result.BillingModel
+// (account-mapped or media-specific model) is selected when the channel
+// explicitly uses BillingModelSourceUpstream, when the request is media-billed
+// (image/video per-unit pricing), or when the account serves hosted models
+// (CN providers / OpenCode Go / Ollama Cloud).
+func (s *OpenAIGatewayService) resolveOpenAIRecordUsageBillingModel(ctx context.Context, apiKey *APIKey, account *Account, result *OpenAIForwardResult, input *OpenAIRecordUsageInput) (string, string) {
+	hostedModels := accountServesHostedModels(account)
+	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
+	if trimmed := strings.TrimSpace(result.BillingModel); trimmed != "" {
+		if input.BillingModelSource == BillingModelSourceUpstream ||
+			result.ImageCount > 0 || result.VideoCount > 0 ||
+			hostedModels {
+			concreteBillingModel = trimmed
+		}
+	} else if input.BillingModelSource == BillingModelSourceUpstream || hostedModels {
+		concreteBillingModel = forwardResultBillingModel(result.UpstreamModel, result.Model)
+	}
+	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
+		strings.TrimSpace(result.UpstreamModel) != "" &&
+		strings.EqualFold(concreteBillingModel, strings.TrimSpace(result.Model)) &&
+		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
+		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
+		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
+	}
+	billingModel := concreteBillingModel
+	channelMapped := input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel
+	if channelMapped {
+		billingModel = input.ChannelMappedModel
+	}
+	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
+		billingModel = input.OriginalModel
+	}
+	if !channelMapped && input.BillingModelSource != BillingModelSourceUpstream &&
+		apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
+		concreteBillingModel != "" && billingModel != concreteBillingModel &&
+		!compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey), billingModel) {
+		billingModel = concreteBillingModel
+	}
+	return billingModel, concreteBillingModel
+}
+
 // RecordUsage records usage and deducts balance
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
 	if input == nil {
@@ -321,35 +365,13 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	videoMultiplier := resolveVideoRateMultiplier(apiKey, baseMultiplier)
 
 	var cost *CostBreakdown
-	concreteBillingModel := forwardResultBillingModel(result.Model, result.UpstreamModel)
-	if result.BillingModel != "" {
-		concreteBillingModel = strings.TrimSpace(result.BillingModel)
-	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
-		strings.TrimSpace(result.UpstreamModel) != "" &&
-		strings.EqualFold(concreteBillingModel, strings.TrimSpace(result.Model)) &&
-		!strings.EqualFold(strings.TrimSpace(result.Model), strings.TrimSpace(result.UpstreamModel)) &&
-		(s.billingService == nil || !s.billingService.HasIdentifiedPositiveTokenPricing(result.Model)) {
-		concreteBillingModel = strings.TrimSpace(result.UpstreamModel)
-	}
-	billingModel := concreteBillingModel
-	if input.BillingModelSource == BillingModelSourceChannelMapped && input.ChannelMappedModel != "" && input.ChannelMappedModel != input.OriginalModel {
-		billingModel = input.ChannelMappedModel
-	}
-	if input.BillingModelSource == BillingModelSourceRequested && input.OriginalModel != "" {
-		billingModel = input.OriginalModel
-	}
-	if apiKey != nil && apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite &&
-		concreteBillingModel != "" && billingModel != concreteBillingModel &&
-		!compositeAliasHasExplicitChannelPrice(s.resolveOpenAIChannelPricing(ctx, billingModel, apiKey), billingModel) {
-		billingModel = concreteBillingModel
-	}
+	billingModel, concreteBillingModel := s.resolveOpenAIRecordUsageBillingModel(ctx, apiKey, account, result, input)
 	billingModels := usageBillingModelCandidates(
 		billingModel,
-		concreteBillingModel,
-		result.BillingModel,
 		input.ChannelMappedModel,
 		input.OriginalModel,
+		concreteBillingModel,
+		result.BillingModel,
 		result.UpstreamModel,
 		result.Model,
 	)

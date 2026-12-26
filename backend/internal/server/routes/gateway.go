@@ -220,7 +220,9 @@ func RegisterGatewayRoutes(
 	{
 		// /v1/messages: auto-route based on group platform
 		gateway.POST("/messages", func(c *gin.Context) {
-			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Messages, h.Gateway.Messages)
+			dispatchOpenAICompatibleGateway(c, h.OpenAIGateway.Messages, func(c *gin.Context) {
+				h.Gateway.CanonicalMessages(c, subscriptionService, h.OpenAIGateway)
+			})
 		})
 		// System One carries only JSON text; groupBodyLimit applies the text body limit.
 		gateway.POST("/systemone", h.Gateway.SystemOne)

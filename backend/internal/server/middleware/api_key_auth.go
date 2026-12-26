@@ -27,6 +27,12 @@ func NewAPIKeyAuthMiddleware(apiKeyService *service.APIKeyService, subscriptionS
 	return APIKeyAuthMiddleware(apiKeyAuthWithSubscription(apiKeyService, subscriptionService, cfg))
 }
 
+func abortWithSubscriptionAuthError(c *gin.Context, code, message string) {
+	// Keep the public response intact and tell Ops that this is a local subscription denial.
+	service.SetOpsLocalErrorType(c, "subscription_error", code)
+	AbortWithError(c, http.StatusForbidden, code, message)
+}
+
 // apiKeyAuthWithSubscription API Key认证中间件（支持订阅验证）
 //
 // 中间件职责分为两层：
@@ -215,7 +221,7 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 			)
 			if subErr != nil {
 				if !skipBilling {
-					AbortWithError(c, 403, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
+					abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
 					return
 				}
 				// skipBilling: 订阅不存在也放行，handler 会返回可用的数据
@@ -260,20 +266,27 @@ func apiKeyAuthWithSubscription(apiKeyService *service.APIKeyService, subscripti
 					_, validateErr = subscriptionService.ValidateAndCheckLimits(subscription, apiKey.Group)
 				}
 				if validateErr != nil {
-					code := "SUBSCRIPTION_INVALID"
-					status := 403
 					if errors.Is(validateErr, service.ErrDailyLimitExceeded) ||
 						errors.Is(validateErr, service.ErrWeeklyLimitExceeded) ||
 						errors.Is(validateErr, service.ErrMonthlyLimitExceeded) {
-						code = "USAGE_LIMIT_EXCEEDED"
-						status = 429
+						AbortWithError(c, http.StatusTooManyRequests, "USAGE_LIMIT_EXCEEDED", validateErr.Error())
+					} else {
+						abortWithSubscriptionAuthError(c, "SUBSCRIPTION_INVALID", validateErr.Error())
 					}
-					AbortWithError(c, status, code, validateErr.Error())
 					return
 				}
 			} else {
-				// 非订阅模式 或 订阅模式但 subscriptionService 未注入：回退到余额检查
+				if isSubscriptionType {
+					abortWithSubscriptionAuthError(c, "SUBSCRIPTION_NOT_FOUND", "No active subscription found for this group")
+					return
+				}
+				if apiKey.Group != nil && apiKey.Group.SubscriptionType != "" && apiKey.Group.SubscriptionType != service.SubscriptionTypeStandard {
+					AbortWithError(c, 503, "BILLING_SERVICE_ERROR", "Group subscription type is not supported")
+					return
+				}
+				// 非订阅模式：余额检查
 				if apiKeyBalanceBelowAuthThreshold(apiKey.User.Balance, cfg) {
+					service.SetOpsLocalErrorType(c, "billing_error", "INSUFFICIENT_BALANCE")
 					AbortWithError(c, 403, "INSUFFICIENT_BALANCE", "Insufficient account balance")
 					return
 				}

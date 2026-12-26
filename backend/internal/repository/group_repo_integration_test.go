@@ -121,6 +121,29 @@ func (s *GroupRepoSuite) TestCreate() {
 	s.Require().Equal("test-create", got.Name)
 }
 
+func (s *GroupRepoSuite) TestCreateFromSourceOrdinaryAnthropicFiltersOpenAIOptIn() {
+	source := &service.Group{Name: "bridge-source", Platform: service.PlatformAnthropic, RateMultiplier: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	s.Require().NoError(s.repo.Create(s.ctx, source))
+	create := func(name, platform, typ, extra string) int64 {
+		var id int64
+		s.Require().NoError(scanSingleRow(s.ctx, s.tx, "INSERT INTO accounts (name, platform, type, extra) VALUES ($1,$2,$3,$4::jsonb) RETURNING id", []any{name, platform, typ, extra}, &id))
+		_, err := s.tx.ExecContext(s.ctx, "INSERT INTO account_groups (account_id,group_id,priority,created_at) VALUES ($1,$2,37,NOW())", id, source.ID)
+		s.Require().NoError(err)
+		return id
+	}
+	native := create("native", service.PlatformAnthropic, service.AccountTypeOAuth, `{}`)
+	enabled := create("enabled", service.PlatformOpenAI, service.AccountTypeOAuth, `{"openai_anthropic_messages_enabled":true}`)
+	create("off", service.PlatformOpenAI, service.AccountTypeOAuth, `{"openai_anthropic_messages_enabled":false}`)
+	create("invalid", service.PlatformOpenAI, service.AccountTypeOAuth, `{"openai_anthropic_messages_enabled":"true"}`)
+	create("wrong-type", service.PlatformOpenAI, service.AccountTypeSetupToken, `{"openai_anthropic_messages_enabled":true}`)
+	copy := &service.Group{Name: "bridge-copy", Platform: source.Platform, RateMultiplier: 1, Status: service.StatusActive, SubscriptionType: service.SubscriptionTypeStandard}
+	s.Require().NoError(s.repo.CreateFromSource(s.ctx, copy, source.ID))
+	s.Require().EqualValues(2, copy.AccountCount)
+	ids, err := s.repo.GetAccountIDsByGroupIDs(s.ctx, []int64{copy.ID})
+	s.Require().NoError(err)
+	s.Require().Equal([]int64{native, enabled}, ids)
+}
+
 func (s *GroupRepoSuite) TestCreateFromSourcePreservesPriorityAndFiltersIneligibleAccounts() {
 	source := &service.Group{
 		Name:             "duplicate-source",

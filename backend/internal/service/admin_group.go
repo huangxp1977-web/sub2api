@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/claude"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/geminicli"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
@@ -381,6 +384,38 @@ func groupSupportsOAuthOnlyFilter(platform string) bool {
 		platform == PlatformComposite
 }
 
+// filterGroupAccountCopies applies the existing OAuth-only filter and the
+// ordinary Anthropic opt-in policy before any membership is replaced.
+func (s *adminServiceImpl) filterGroupAccountCopies(ctx context.Context, group *Group, existingGroupID int64, ids []int64) ([]int64, error) {
+	bridge := group.Platform == PlatformAnthropic
+	oauthOnly := group.RequireOAuthOnly && groupSupportsOAuthOnlyFilter(group.Platform)
+	if len(ids) == 0 || (!bridge && !oauthOnly) {
+		return ids, nil
+	}
+	accounts, err := s.accountRepo.GetByIDs(ctx, ids)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch accounts for group copy: %w", err)
+	}
+	allowed := make(map[int64]bool, len(accounts))
+	for _, account := range accounts {
+		if account == nil || (oauthOnly && account.Type == AccountTypeAPIKey) {
+			continue
+		}
+		if bridge && account.Platform == PlatformOpenAI && !openAIAnthropicMessagesEnabled(account) &&
+			(existingGroupID <= 0 || !account.matchesSchedulingGroup(&existingGroupID)) {
+			continue
+		}
+		allowed[account.ID] = true
+	}
+	filtered := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if allowed[id] {
+			filtered = append(filtered, id)
+		}
+	}
+	return filtered, nil
+}
+
 func groupSupportsOpenAIFast(platform string) bool {
 	return platform == PlatformOpenAI || platform == PlatformComposite
 }
@@ -604,6 +639,7 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		Platform:                        platform,
 		RateMultiplier:                  input.RateMultiplier,
 		IsExclusive:                     input.IsExclusive,
+		PortalKeyHidden:                 input.PortalKeyHidden,
 		Status:                          StatusActive,
 		SubscriptionType:                subscriptionType,
 		DailyLimitUSD:                   dailyLimit,
@@ -670,29 +706,12 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		group.AllowLive = false
 	}
 	sanitizeGroupReasoningEffortPolicy(group)
-	if err := s.groupRepo.Create(ctx, group); err != nil {
+	accountIDsToCopy, err = s.filterGroupAccountCopies(ctx, group, 0, accountIDsToCopy)
+	if err != nil {
 		return nil, err
 	}
-
-	// require_oauth_only: 过滤掉 apikey 类型账号
-	if group.RequireOAuthOnly && groupSupportsOAuthOnlyFilter(group.Platform) && len(accountIDsToCopy) > 0 {
-		accounts, err := s.accountRepo.GetByIDs(ctx, accountIDsToCopy)
-		if err != nil {
-			return nil, fmt.Errorf("failed to fetch accounts for oauth filter: %w", err)
-		}
-		oauthIDs := make(map[int64]struct{}, len(accounts))
-		for _, acc := range accounts {
-			if acc.Type != AccountTypeAPIKey {
-				oauthIDs[acc.ID] = struct{}{}
-			}
-		}
-		var filtered []int64
-		for _, aid := range accountIDsToCopy {
-			if _, ok := oauthIDs[aid]; ok {
-				filtered = append(filtered, aid)
-			}
-		}
-		accountIDsToCopy = filtered
+	if err := s.groupRepo.Create(ctx, group); err != nil {
+		return nil, err
 	}
 
 	// 如果有需要复制的账号，绑定到新分组
@@ -833,6 +852,9 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 	if input.IsExclusive != nil {
 		group.IsExclusive = *input.IsExclusive
+	}
+	if input.PortalKeyHidden != nil {
+		group.PortalKeyHidden = *input.PortalKeyHidden
 	}
 	if input.Status != "" {
 		group.Status = input.Status
@@ -1114,21 +1136,7 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 	}
 
-	if err := s.groupRepo.Update(ctx, group); err != nil {
-		return nil, err
-	}
-
-	if s.authCacheInvalidator != nil {
-		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
-	}
-
-	// 平台变了就失效渠道缓存：该缓存持有 groupID → platform，而渠道定价 / 模型映射 /
-	// 模型白名单都按平台严格隔离。不失效的话，缓存最长 10 分钟仍按旧平台匹配，
-	// 期间定价查不到会静默回落到 LiteLLM 价格表、映射与白名单也不生效。
-	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
-		s.channelCacheInvalidator.InvalidateCache()
-	}
-
+	var accountIDsToCopy []int64
 	// 如果指定了复制账号的源分组，同步绑定（替换当前分组的账号）
 	if len(input.CopyAccountsFromGroupIDs) > 0 {
 		// 去重源分组 IDs
@@ -1158,35 +1166,37 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		}
 
 		// 获取所有源分组的账号（去重）
-		accountIDsToCopy, err := s.groupRepo.GetAccountIDsByGroupIDs(ctx, uniqueSourceGroupIDs)
+		accountIDsToCopy, err = s.groupRepo.GetAccountIDsByGroupIDs(ctx, uniqueSourceGroupIDs)
 		if err != nil {
 			return nil, fmt.Errorf("failed to get accounts from source groups: %w", err)
 		}
 
-		// 先清空当前分组的所有账号绑定
-		if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, id); err != nil {
-			return nil, fmt.Errorf("failed to clear existing account bindings: %w", err)
+		accountIDsToCopy, err = s.filterGroupAccountCopies(ctx, group, id, accountIDsToCopy)
+		if err != nil {
+			return nil, err
 		}
 
-		// require_oauth_only: 过滤掉 apikey 类型账号
-		if group.RequireOAuthOnly && groupSupportsOAuthOnlyFilter(group.Platform) && len(accountIDsToCopy) > 0 {
-			accounts, err := s.accountRepo.GetByIDs(ctx, accountIDsToCopy)
-			if err != nil {
-				return nil, fmt.Errorf("failed to fetch accounts for oauth filter: %w", err)
-			}
-			oauthIDs := make(map[int64]struct{}, len(accounts))
-			for _, acc := range accounts {
-				if acc.Type != AccountTypeAPIKey {
-					oauthIDs[acc.ID] = struct{}{}
-				}
-			}
-			var filtered []int64
-			for _, aid := range accountIDsToCopy {
-				if _, ok := oauthIDs[aid]; ok {
-					filtered = append(filtered, aid)
-				}
-			}
-			accountIDsToCopy = filtered
+	}
+
+	if err := s.groupRepo.Update(ctx, group); err != nil {
+		return nil, err
+	}
+
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, id)
+	}
+
+	// 平台变了就失效渠道缓存：该缓存持有 groupID → platform，而渠道定价 / 模型映射 /
+	// 模型白名单都按平台严格隔离。不失效的话，缓存最长 10 分钟仍按旧平台匹配，
+	// 期间定价查不到会静默回落到 LiteLLM 价格表、映射与白名单也不生效。
+	if group.Platform != previousPlatform && s.channelCacheInvalidator != nil {
+		s.channelCacheInvalidator.InvalidateCache()
+	}
+
+	if len(input.CopyAccountsFromGroupIDs) > 0 {
+		// Resolve eligibility before clearing current memberships.
+		if _, err := s.groupRepo.DeleteAccountGroupsByGroupID(ctx, id); err != nil {
+			return nil, fmt.Errorf("failed to clear existing account bindings: %w", err)
 		}
 
 		// 再绑定源分组的账号
@@ -1380,6 +1390,165 @@ func (s *adminServiceImpl) UpdateGroupSortOrders(ctx context.Context, updates []
 		return err
 	}
 	return s.groupRepo.UpdateSortOrders(ctx, updates)
+}
+
+// AdminCreateUserAPIKey 管理员为指定用户代建 API Key。
+// 允许绑定 portal_key_hidden=true 的分组，且不走用户自助创建的限流/数量上限；
+// 订阅分组仍需校验用户持有有效订阅，专属标准分组在事务内自动授予 allowed_groups。
+func (s *adminServiceImpl) AdminCreateUserAPIKey(ctx context.Context, userID int64, input AdminCreateUserAPIKeyInput) (*APIKey, error) {
+	name := strings.TrimSpace(input.Name)
+	if name == "" {
+		return nil, infraerrors.BadRequest("API_KEY_NAME_REQUIRED", "api key name is required")
+	}
+	for _, v := range []float64{input.Quota, input.RateLimit5h, input.RateLimit1d, input.RateLimit7d} {
+		if err := validateAPIKeyLimit(v); err != nil {
+			return nil, err
+		}
+	}
+	if input.ExpiresInDays != nil && *input.ExpiresInDays <= 0 {
+		return nil, infraerrors.BadRequest("API_KEY_EXPIRY_INVALID", "expires_in_days must be greater than zero")
+	}
+	if len(input.IPWhitelist) > 0 {
+		if invalid := ip.ValidateIPPatterns(input.IPWhitelist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+	if len(input.IPBlacklist) > 0 {
+		if invalid := ip.ValidateIPPatterns(input.IPBlacklist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+	if input.GroupID != nil && *input.GroupID <= 0 {
+		return nil, infraerrors.BadRequest("INVALID_GROUP_ID", "group_id must be positive")
+	}
+
+	if _, err := s.userRepo.GetByID(ctx, userID); err != nil {
+		return nil, err
+	}
+
+	var group *Group
+	var groupID *int64
+	if input.GroupID != nil {
+		var err error
+		group, err = s.groupRepo.GetByID(ctx, *input.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		if group.Status != StatusActive {
+			return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+		}
+		if group.IsSubscriptionType() {
+			if s.userSubRepo == nil {
+				return nil, infraerrors.InternalServer("SUBSCRIPTION_REPOSITORY_UNAVAILABLE", "subscription repository is not configured")
+			}
+			if _, err := s.userSubRepo.GetActiveByUserIDAndGroupID(ctx, userID, group.ID); err != nil {
+				if errors.Is(err, ErrSubscriptionNotFound) {
+					return nil, infraerrors.BadRequest("SUBSCRIPTION_REQUIRED", "user does not have an active subscription for this group")
+				}
+				return nil, err
+			}
+		}
+		gid := group.ID
+		groupID = &gid
+	}
+
+	prefix := ""
+	if s.cfg != nil {
+		prefix = s.cfg.Default.APIKeyPrefix
+	}
+	key, err := generateRandomAPIKey(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("generate key: %w", err)
+	}
+
+	apiKey := &APIKey{
+		UserID:      userID,
+		Key:         key,
+		Name:        html.EscapeString(name),
+		GroupID:     groupID,
+		Group:       group,
+		Status:      StatusActive,
+		IPWhitelist: slices.Clone(input.IPWhitelist),
+		IPBlacklist: slices.Clone(input.IPBlacklist),
+		Quota:       input.Quota,
+		QuotaUsed:   0,
+		RateLimit5h: input.RateLimit5h,
+		RateLimit1d: input.RateLimit1d,
+		RateLimit7d: input.RateLimit7d,
+	}
+	if input.ExpiresInDays != nil && *input.ExpiresInDays > 0 {
+		expiresAt := time.Now().AddDate(0, 0, *input.ExpiresInDays)
+		apiKey.ExpiresAt = &expiresAt
+	}
+
+	if group != nil && group.IsExclusive && !group.IsSubscriptionType() {
+		opCtx := ctx
+		var tx *dbent.Tx
+		if s.entClient == nil {
+			logger.LegacyPrintf("service.admin", "Warning: entClient is nil, skipping transaction protection for exclusive group key creation")
+		} else {
+			var txErr error
+			tx, txErr = s.entClient.Tx(ctx)
+			if txErr != nil {
+				return nil, fmt.Errorf("begin transaction: %w", txErr)
+			}
+			defer func() { _ = tx.Rollback() }()
+			opCtx = dbent.NewTxContext(ctx, tx)
+		}
+
+		if addErr := s.userRepo.AddGroupToAllowedGroups(opCtx, userID, group.ID); addErr != nil {
+			return nil, fmt.Errorf("add group to user allowed groups: %w", addErr)
+		}
+		if err := s.apiKeyRepo.Create(opCtx, apiKey); err != nil {
+			return nil, fmt.Errorf("create api key: %w", err)
+		}
+		if tx != nil {
+			if err := tx.Commit(); err != nil {
+				return nil, fmt.Errorf("commit transaction: %w", err)
+			}
+		}
+	} else {
+		if err := s.apiKeyRepo.Create(ctx, apiKey); err != nil {
+			return nil, fmt.Errorf("create api key: %w", err)
+		}
+	}
+
+	apiKey.Group = group
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	}
+	return apiKey, nil
+}
+
+// AdminUpdateAPIKeyIPWhitelist 管理员更新 API Key 的 IP 白名单。
+// 传入空切片会清空持久化白名单并失效 L1+L2 认证缓存。
+func (s *adminServiceImpl) AdminUpdateAPIKeyIPWhitelist(ctx context.Context, keyID int64, ipWhitelist []string) (*APIKey, error) {
+	if len(ipWhitelist) > 0 {
+		if invalid := ip.ValidateIPPatterns(ipWhitelist); len(invalid) > 0 {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidIPPattern, invalid)
+		}
+	}
+
+	apiKey, err := s.apiKeyRepo.GetByID(ctx, keyID)
+	if err != nil {
+		return nil, err
+	}
+
+	if len(ipWhitelist) == 0 {
+		apiKey.IPWhitelist = []string{}
+	} else {
+		apiKey.IPWhitelist = slices.Clone(ipWhitelist)
+	}
+
+	if err := s.apiKeyRepo.Update(ctx, apiKey, APIKeyUpdateFields{IPRules: true}); err != nil {
+		return nil, fmt.Errorf("update api key ip whitelist: %w", err)
+	}
+
+	if s.authCacheInvalidator != nil {
+		s.authCacheInvalidator.InvalidateAuthCacheByKey(ctx, apiKey.Key)
+	}
+
+	return apiKey, nil
 }
 
 // AdminUpdateAPIKeyGroupID 管理员修改 API Key 分组绑定

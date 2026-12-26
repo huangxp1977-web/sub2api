@@ -195,7 +195,9 @@ func TestCreateShadowInheritsParentEffectiveOpenAILongContextBillingValue(t *tes
 func TestCreateShadow_BindGroups(t *testing.T) {
 	ctx := context.Background()
 	repo := newSparkShadowRepoStub()
-	svc := &adminServiceImpl{accountRepo: repo}
+	const testGroupID = int64(42)
+	groups := &groupRepoStubForAdmin{getByIDByID: map[int64]*Group{testGroupID: {ID: testGroupID, Platform: PlatformOpenAI}}}
+	svc := &adminServiceImpl{accountRepo: repo, groupRepo: groups}
 
 	parent := &Account{
 		Name:     "parent",
@@ -208,7 +210,6 @@ func TestCreateShadow_BindGroups(t *testing.T) {
 	}
 	require.NoError(t, repo.Create(ctx, parent))
 
-	const testGroupID = int64(42)
 	shadow, err := svc.CreateShadow(ctx, parent.ID, ShadowOptions{
 		Name:     "p-spark",
 		GroupIDs: []int64{testGroupID},
@@ -465,8 +466,10 @@ func TestCreateShadow_DefaultGroupBinding(t *testing.T) {
 func TestCreateShadow_InheritsParentGroups(t *testing.T) {
 	ctx := context.Background()
 	repo := newSparkShadowRepoStub()
-	// groupRepo 故意提供 openai-default,以证明「继承母分组」优先于「回落 openai-default」。
-	groupRepo := &sparkShadowGroupRepoStub{groups: []Group{{ID: 99, Name: PlatformOpenAI + "-default"}}}
+	// The listed group platforms are both eligible for inheritance.
+	groupRepo := &groupRepoStubForAdmin{getByIDByID: map[int64]*Group{
+		11: {ID: 11, Platform: PlatformOpenAI}, 22: {ID: 22, Platform: PlatformComposite},
+	}}
 	svc := &adminServiceImpl{accountRepo: repo, groupRepo: groupRepo}
 
 	parent := &Account{
@@ -760,6 +763,13 @@ func (s *bindFailRepoStub) BindGroups(_ context.Context, _ int64, _ []int64) err
 type sparkShadowValidatingGroupRepoStub struct {
 	groupRepoStub
 	existing map[int64]bool
+}
+
+func (s *sparkShadowValidatingGroupRepoStub) GetByIDLite(_ context.Context, id int64) (*Group, error) {
+	if !s.existing[id] {
+		return nil, ErrGroupNotFound
+	}
+	return &Group{ID: id, Platform: PlatformOpenAI}, nil
 }
 
 func (s *sparkShadowValidatingGroupRepoStub) ExistsByIDs(_ context.Context, ids []int64) (map[int64]bool, error) {

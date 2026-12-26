@@ -8,6 +8,14 @@ import (
 // buildAnthropicMessagesURL appends the Messages endpoint to an already validated
 // base URL. Cloudflare's account REST endpoint rejects the beta query parameter;
 // all other upstreams, including Cloudflare's native gateway, keep it.
+func buildClaudeSupplyAnthropicMessagesURL(baseURL string) string {
+	baseURL = strings.TrimRight(baseURL, "/")
+	if strings.HasSuffix(baseURL, "/v1") {
+		baseURL = strings.TrimSuffix(baseURL, "/v1")
+	}
+	return buildAnthropicMessagesURL(baseURL)
+}
+
 func buildAnthropicMessagesURL(baseURL string) string {
 	targetURL := strings.TrimRight(baseURL, "/") + "/v1/messages"
 	parsed, err := url.Parse(targetURL)

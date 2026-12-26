@@ -772,6 +772,40 @@ func (s *stubAdminService) UpdateGroupSortOrders(ctx context.Context, updates []
 	return nil
 }
 
+func (s *stubAdminService) AdminCreateUserAPIKey(ctx context.Context, userID int64, input service.AdminCreateUserAPIKeyInput) (*service.APIKey, error) {
+	key := service.APIKey{
+		ID:          int64(len(s.apiKeys) + 100),
+		UserID:      userID,
+		Key:         "sk-stub-created-key",
+		Name:        input.Name,
+		GroupID:     input.GroupID,
+		Status:      service.StatusActive,
+		IPWhitelist: append([]string(nil), input.IPWhitelist...),
+		IPBlacklist: append([]string(nil), input.IPBlacklist...),
+		Quota:       input.Quota,
+		RateLimit5h: input.RateLimit5h,
+		RateLimit1d: input.RateLimit1d,
+		RateLimit7d: input.RateLimit7d,
+	}
+	s.apiKeys = append(s.apiKeys, key)
+	return &key, nil
+}
+
+func (s *stubAdminService) AdminUpdateAPIKeyIPWhitelist(ctx context.Context, keyID int64, ipWhitelist []string) (*service.APIKey, error) {
+	for i := range s.apiKeys {
+		if s.apiKeys[i].ID == keyID {
+			if len(ipWhitelist) == 0 {
+				s.apiKeys[i].IPWhitelist = []string{}
+			} else {
+				s.apiKeys[i].IPWhitelist = append([]string(nil), ipWhitelist...)
+			}
+			k := s.apiKeys[i]
+			return &k, nil
+		}
+	}
+	return nil, service.ErrAPIKeyNotFound
+}
+
 func (s *stubAdminService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	for i := range s.apiKeys {
 		if s.apiKeys[i].ID == keyID {

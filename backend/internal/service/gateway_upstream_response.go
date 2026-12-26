@@ -898,10 +898,13 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 			body = []byte(fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":%q}}`, reason, message))
 		}
 		_, _ = fmt.Fprintf(w, "event: error\ndata: %s\n\n", body)
+		c.Set(gatewayStreamTerminalErrorSentKey, true)
 		flusher.Flush()
 	}
 
-	needModelReplace := originalModel != mappedModel
+	publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode)
+	needModelReplace := !messages && originalModel != mappedModel
+	seenMessageStart := false
 	clientModel := compositeClientModel(ctx, "")
 	clientDisconnected := false // 客户端断开标志，断开后继续读取上游以获取完整usage
 	toolNameRestorer := newToolNameStreamRestorer(toolNameRewriteFromContext(c))
@@ -1072,6 +1075,18 @@ func (s *GatewayService) handleStreamingResponse(ctx context.Context, resp *http
 		}
 
 		usagePatch := s.extractSSEUsagePatch(event)
+		if publicModel != "" && eventName == "message_start" && eventType == "message_start" && !seenMessageStart {
+			seenMessageStart = true
+			if eventChanged {
+				if msg, ok := event["message"].(map[string]any); ok {
+					if model, ok := msg["model"].(string); ok && model != publicModel {
+						msg["model"] = publicModel
+					}
+				}
+			} else {
+				dataLine = string(rewriteMessagesPublicModel([]byte(dataLine), "message.model", publicModel))
+			}
+		}
 		if anthropicStreamEventIsTerminal(eventName, dataLine) {
 			sawTerminalEvent = true
 		}
@@ -1648,7 +1663,9 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	}
 
 	// 如果有模型映射，替换响应中的model字段
-	if originalModel != mappedModel {
+	if publicModel, messages := messagesPublicResponseModel(ctx, resp.StatusCode); messages {
+		body = rewriteMessagesJSONPublicModel(body, publicModel)
+	} else if originalModel != mappedModel {
 		body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
 	}
 	body = restoreCompositeClientModel(ctx, body)
@@ -1668,6 +1685,33 @@ func (s *GatewayService) handleNonStreamingResponse(ctx context.Context, resp *h
 	c.Data(resp.StatusCode, contentType, body)
 
 	return &response.Usage, nil
+}
+
+const gatewayStreamTerminalErrorSentKey = "gateway_stream_terminal_error_sent"
+
+// GatewayStreamTerminalErrorSent distinguishes a complete error frame from partial stream output.
+func GatewayStreamTerminalErrorSent(c *gin.Context) bool {
+	return c != nil && c.GetBool(gatewayStreamTerminalErrorSentKey)
+}
+
+// rewriteMessagesJSONPublicModel rewrites top-level "model" on non-error JSON responses.
+func rewriteMessagesJSONPublicModel(body []byte, publicModel string) []byte {
+	if publicModel == "" || gjson.GetBytes(body, "type").String() == "error" || gjson.GetBytes(body, "error").Exists() {
+		return body
+	}
+	return rewriteMessagesPublicModel(body, "model", publicModel)
+}
+
+// rewriteMessagesPublicModel leaves absent, non-string and identical fields untouched.
+func rewriteMessagesPublicModel(body []byte, path, publicModel string) []byte {
+	field := gjson.GetBytes(body, path)
+	if publicModel == "" || field.Type != gjson.String || field.Str == publicModel {
+		return body
+	}
+	if rewritten, err := sjson.SetBytes(body, path, publicModel); err == nil {
+		return rewritten
+	}
+	return body
 }
 
 // replaceModelInResponseBody 替换响应体中的model字段

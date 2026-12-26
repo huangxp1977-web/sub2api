@@ -15,8 +15,10 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai_compat"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openaivideo"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestidentity"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Forward forwards request to OpenAI API
@@ -1166,8 +1168,37 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 				upstreamCtx, releaseUpstreamCtx, startTime.Add(firstOutputTimeout),
 			)
 		}
-		syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, body, token, reqStream, promptCacheKey, isCodexCLI)
+		outgoingBody := body
+		neutralizedInstructions := false
+		if account.Platform == PlatformOpenAI && account.IsOpenAIApiKey() &&
+			c != nil && c.Request != nil && c.Request.URL != nil &&
+			GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
+			c.Request.Method == http.MethodPost && c.Request.URL.Path == "/v1/responses" &&
+			c.FullPath() == "/v1/responses" && openAIResponsesRequestPathSuffix(c) == "" {
+			instructions := gjson.GetBytes(body, "instructions")
+			if instructions.Type == gjson.String {
+				original := instructions.String()
+				if neutralized := requestidentity.NeutralizeSystemIdentity(original); neutralized != original {
+					patched, patchErr := sjson.SetBytes(body, "instructions", neutralized)
+					if patchErr != nil {
+						if headerGuard != nil {
+							headerGuard.close()
+						} else {
+							releaseUpstreamCtx()
+						}
+						return nil, fmt.Errorf("neutralize OpenAI Responses instructions: %w", patchErr)
+					}
+					outgoingBody = patched
+					neutralizedInstructions = true
+				}
+			}
+		}
+		if neutralizedInstructions {
+			syncOpenAIResponsesInstructionsEcho(c, outgoingBody)
+		} else {
+			syncOpenAIResponsesInstructionsEchoRaw(c, requestView.HasInstructions, requestView.InstructionsRaw)
+		}
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, outgoingBody, token, reqStream, promptCacheKey, isCodexCLI)
 		if headerGuard == nil {
 			releaseUpstreamCtx()
 		}

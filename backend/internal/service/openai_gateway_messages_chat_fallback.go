@@ -43,11 +43,11 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
 		return nil, fmt.Errorf("parse anthropic request: %w", err)
 	}
-	originalModel := anthropicReq.Model
-	if strings.TrimSpace(originalModel) == "" {
+	if strings.TrimSpace(anthropicReq.Model) == "" {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", "model is required")
 		return nil, fmt.Errorf("missing model in request")
 	}
+	originalModel := ordinaryAnthropicMessagesPublicModel(ctx, anthropicReq.Model)
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	clientStream := anthropicReq.Stream
 

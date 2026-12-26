@@ -149,6 +149,7 @@ type APIKeyAuthGroupSnapshot struct {
 
 	// RequirePrivacySet 由 OpenAI 选号从 ctx 分组读取，与 GetByKeyForAuth 投影同步。
 	RequirePrivacySet bool `json:"require_privacy_set"`
+	RequireOAuthOnly  bool `json:"require_oauth_only"`
 }
 
 // APIKeyAuthCacheEntry 缓存条目，支持负缓存

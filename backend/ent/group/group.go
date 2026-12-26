@@ -40,6 +40,8 @@ const (
 	FieldPeakRateMultiplier = "peak_rate_multiplier"
 	// FieldIsExclusive holds the string denoting the is_exclusive field in the database.
 	FieldIsExclusive = "is_exclusive"
+	// FieldPortalKeyHidden holds the string denoting the portal_key_hidden field in the database.
+	FieldPortalKeyHidden = "portal_key_hidden"
 	// FieldStatus holds the string denoting the status field in the database.
 	FieldStatus = "status"
 	// FieldDuplicateOperationID holds the string denoting the duplicate_operation_id field in the database.
@@ -243,6 +245,7 @@ var Columns = []string{
 	FieldPeakEnd,
 	FieldPeakRateMultiplier,
 	FieldIsExclusive,
+	FieldPortalKeyHidden,
 	FieldStatus,
 	FieldDuplicateOperationID,
 	FieldPlatform,
@@ -356,6 +359,8 @@ var (
 	DefaultPeakRateMultiplier float64
 	// DefaultIsExclusive holds the default value on creation for the "is_exclusive" field.
 	DefaultIsExclusive bool
+	// DefaultPortalKeyHidden holds the default value on creation for the "portal_key_hidden" field.
+	DefaultPortalKeyHidden bool
 	// DefaultStatus holds the default value on creation for the "status" field.
 	DefaultStatus string
 	// StatusValidator is a validator for the "status" field. It is called by the builders before save.
@@ -515,6 +520,11 @@ func ByPeakRateMultiplier(opts ...sql.OrderTermOption) OrderOption {
 // ByIsExclusive orders the results by the is_exclusive field.
 func ByIsExclusive(opts ...sql.OrderTermOption) OrderOption {
 	return sql.OrderByField(FieldIsExclusive, opts...).ToFunc()
+}
+
+// ByPortalKeyHidden orders the results by the portal_key_hidden field.
+func ByPortalKeyHidden(opts ...sql.OrderTermOption) OrderOption {
+	return sql.OrderByField(FieldPortalKeyHidden, opts...).ToFunc()
 }
 
 // ByStatus orders the results by the status field.

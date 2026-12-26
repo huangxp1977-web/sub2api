@@ -240,3 +240,124 @@ type failingUpdateGroupService struct {
 func (f *failingUpdateGroupService) AdminUpdateAPIKeyGroupID(_ context.Context, _ int64, _ *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	return nil, f.err
 }
+
+type spyAPIKeyUpdateService struct {
+	*stubAdminService
+	resetCalled       int
+	ipWhitelistCalled int
+	groupIDCalled     int
+	lastIPWhitelist   []string
+}
+
+func (s *spyAPIKeyUpdateService) AdminResetAPIKeyRateLimitUsage(ctx context.Context, keyID int64) (*service.APIKey, error) {
+	s.resetCalled++
+	return s.stubAdminService.AdminResetAPIKeyRateLimitUsage(ctx, keyID)
+}
+
+func (s *spyAPIKeyUpdateService) AdminUpdateAPIKeyIPWhitelist(ctx context.Context, keyID int64, ipWhitelist []string) (*service.APIKey, error) {
+	s.ipWhitelistCalled++
+	s.lastIPWhitelist = append([]string(nil), ipWhitelist...)
+	return s.stubAdminService.AdminUpdateAPIKeyIPWhitelist(ctx, keyID, ipWhitelist)
+}
+
+func (s *spyAPIKeyUpdateService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
+	s.groupIDCalled++
+	return s.stubAdminService.AdminUpdateAPIKeyGroupID(ctx, keyID, groupID)
+}
+
+func TestAdminAPIKeyHandler_UpdateGroup_IPWhitelistOnlyAndClear(t *testing.T) {
+	t.Run("set ip_whitelist only", func(t *testing.T) {
+		svc := &spyAPIKeyUpdateService{stubAdminService: newStubAdminService()}
+		router := setupAPIKeyHandler(svc)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(`{"ip_whitelist":["1.2.3.4"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, 1, svc.ipWhitelistCalled)
+		require.Equal(t, []string{"1.2.3.4"}, svc.lastIPWhitelist)
+
+		var resp struct {
+			Data struct {
+				APIKey struct {
+					IPWhitelist []string `json:"ip_whitelist"`
+				} `json:"api_key"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, []string{"1.2.3.4"}, resp.Data.APIKey.IPWhitelist)
+	})
+
+	t.Run("clear ip_whitelist with empty array", func(t *testing.T) {
+		stub := newStubAdminService()
+		stub.apiKeys[0].IPWhitelist = []string{"1.2.3.4"}
+		svc := &spyAPIKeyUpdateService{stubAdminService: stub}
+		router := setupAPIKeyHandler(svc)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(`{"ip_whitelist":[]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, 1, svc.ipWhitelistCalled)
+		require.Empty(t, svc.lastIPWhitelist)
+
+		var resp struct {
+			Data struct {
+				APIKey struct {
+					IPWhitelist []string `json:"ip_whitelist"`
+				} `json:"api_key"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Empty(t, resp.Data.APIKey.IPWhitelist)
+	})
+
+	t.Run("reset_rate_limit_usage and ip_whitelist together preserves latest whitelist", func(t *testing.T) {
+		stub := newStubAdminService()
+		stub.apiKeys[0].Usage5h = 2.5
+		stub.apiKeys[0].IPWhitelist = []string{"9.9.9.9"}
+		svc := &spyAPIKeyUpdateService{stubAdminService: stub}
+		router := setupAPIKeyHandler(svc)
+
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(`{"reset_rate_limit_usage":true,"ip_whitelist":["5.6.7.8"]}`))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.Equal(t, 1, svc.resetCalled)
+		require.Equal(t, 1, svc.ipWhitelistCalled)
+
+		var resp struct {
+			Data struct {
+				APIKey struct {
+					Usage5h     float64  `json:"usage_5h"`
+					IPWhitelist []string `json:"ip_whitelist"`
+				} `json:"api_key"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Zero(t, resp.Data.APIKey.Usage5h)
+		require.Equal(t, []string{"5.6.7.8"}, resp.Data.APIKey.IPWhitelist)
+	})
+}
+
+func TestAdminAPIKeyHandler_UpdateGroup_InvalidIPWhitelistAbortsBeforeSideEffects(t *testing.T) {
+	svc := &spyAPIKeyUpdateService{stubAdminService: newStubAdminService()}
+	router := setupAPIKeyHandler(svc)
+
+	body := `{"group_id":5,"reset_rate_limit_usage":true,"ip_whitelist":["bad-ip"]}`
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	require.Zero(t, svc.resetCalled, "AdminResetAPIKeyRateLimitUsage must not be called")
+	require.Zero(t, svc.ipWhitelistCalled, "AdminUpdateAPIKeyIPWhitelist must not be called")
+	require.Zero(t, svc.groupIDCalled, "AdminUpdateAPIKeyGroupID must not be called")
+}

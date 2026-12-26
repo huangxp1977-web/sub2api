@@ -711,7 +711,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.updateOpenAIAccountFromCRS(ctx, existing); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -873,7 +873,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := s.updateOpenAIAccountFromCRS(ctx, existing); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -1217,6 +1217,16 @@ func mergeCRSOpenAIExtra(accountType string, existing, updates map[string]any) (
 		return nil, err
 	}
 	return normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(PlatformOpenAI, accountType, merged)
+}
+
+// CRS synchronization updates imported metadata, not the locally managed Messages opt-in.
+func (s *CRSSyncService) updateOpenAIAccountFromCRS(ctx context.Context, account *Account) error {
+	if updater, ok := s.accountRepo.(AccountBillingSettingsRepository); ok {
+		return updater.UpdateWithAccountBillingSettings(ctx, account, AccountBillingSettingsUpdate{
+			RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true, PreserveOpenAIAnthropicMessages: true,
+		})
+	}
+	return s.accountRepo.Update(ctx, account)
 }
 
 func (s *CRSSyncService) mapOrCreateProxy(ctx context.Context, enabled bool, cached *[]Proxy, src *crsProxy, defaultName string) (*int64, error) {

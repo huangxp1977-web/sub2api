@@ -101,6 +101,7 @@ func createGroupRecord(ctx context.Context, client *dbent.Client, groupIn *servi
 		SetRateMultiplier(groupIn.RateMultiplier).
 		SetSortOrder(groupIn.SortOrder).
 		SetIsExclusive(groupIn.IsExclusive).
+		SetPortalKeyHidden(groupIn.PortalKeyHidden).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).
@@ -234,11 +235,17 @@ func (r *groupRepository) CreateFromSource(ctx context.Context, groupIn *service
 		 WHERE ag.group_id = $1
 		   AND a.deleted_at IS NULL
 		   AND (NOT $3 OR a.type <> $4)
+			   AND (NOT $5 OR a.platform <> $6 OR (
+			        a.type IN ($4, $7) AND a.extra -> 'openai_anthropic_messages_enabled' = 'true'::jsonb
+			   ))
 		 ON CONFLICT (account_id, group_id) DO NOTHING`,
 		sourceGroupID,
 		groupIn.ID,
 		groupIn.RequireOAuthOnly,
 		service.AccountTypeAPIKey,
+		groupIn.Platform == service.PlatformAnthropic,
+		service.PlatformOpenAI,
+		service.AccountTypeOAuth,
 	)
 	if err != nil {
 		return err
@@ -295,6 +302,7 @@ func (r *groupRepository) Update(ctx context.Context, groupIn *service.Group) er
 		SetPlatform(groupIn.Platform).
 		SetRateMultiplier(groupIn.RateMultiplier).
 		SetIsExclusive(groupIn.IsExclusive).
+		SetPortalKeyHidden(groupIn.PortalKeyHidden).
 		SetStatus(groupIn.Status).
 		SetSubscriptionType(groupIn.SubscriptionType).
 		SetNillableDailyLimitUsd(groupIn.DailyLimitUSD).

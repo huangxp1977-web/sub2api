@@ -3,6 +3,7 @@
 package service
 
 import (
+	"context"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -130,6 +131,36 @@ func TestCRSSyncOpenAIIgnoreDefaultServiceTierDowngrade(t *testing.T) {
 			if tt.wantPresent {
 				require.Equal(t, tt.wantEnabled, stored)
 			}
+		})
+	}
+}
+
+type crsBridgePauseRepo struct {
+	*crsLongContextAccountRepo
+	updateSettings AccountBillingSettingsUpdate
+}
+
+func (r *crsBridgePauseRepo) UpdateWithAccountBillingSettings(ctx context.Context, account *Account, settings AccountBillingSettingsUpdate) error {
+	r.updateSettings = settings
+	return r.crsLongContextAccountRepo.Update(ctx, account)
+}
+
+func TestCRSOpenAIUpdatePreservesConcurrentMessagesPause(t *testing.T) {
+	for _, collection := range []string{"openaiOAuthAccounts", "openaiResponsesAccounts"} {
+		t.Run(collection, func(t *testing.T) {
+			typ := AccountTypeOAuth
+			credentials := map[string]any{"access_token": "fixture"}
+			if collection == "openaiResponsesAccounts" {
+				typ = AccountTypeAPIKey
+				credentials = map[string]any{"api_key": "fixture", "base_url": "https://relay.example"}
+			}
+			existing := &Account{ID: 42, Platform: PlatformOpenAI, Type: typ, Credentials: credentials,
+				Extra: map[string]any{"crs_account_id": "crs-openai-1", OpenAIAnthropicMessagesEnabledKey: true}}
+			repo := &crsBridgePauseRepo{crsLongContextAccountRepo: newCRSLongContextAccountRepo(existing)}
+			result := runCRSOpenAILongContextSync(t, repo, crsOpenAILongContextSource{collection: collection, credentials: credentials})
+			require.Len(t, result.Items, 1)
+			require.Equal(t, "updated", result.Items[0].Action)
+			require.True(t, repo.updateSettings.PreserveOpenAIAnthropicMessages, "sync must preserve the switch from the locked row rather than an earlier read")
 		})
 	}
 }

@@ -1101,6 +1101,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 	if s.schedulerSnapshot != nil {
 		accounts, useMixed, err := s.schedulerSnapshot.ListSchedulableAccounts(ctx, groupID, platform, hasForcePlatform)
 		if err == nil {
+			accounts = s.appendOrdinaryAnthropicOpenAIAccounts(ctx, accounts, groupID, platform, hasForcePlatform)
 			accounts = s.filterAccountsBySchedulingThreshold(ctx, accounts)
 			if platform == PlatformGrok || strings.EqualFold(platform, PlatformGrok) {
 				accounts = s.filterGrokFreeQuotaAccountsForGateway(ctx, accounts)
@@ -1166,6 +1167,7 @@ func (s *GatewayService) listSchedulableAccounts(ctx context.Context, groupID *i
 					"tls_fingerprint", acc.IsTLSFingerprintEnabled())
 			}
 		}
+		filtered = s.appendOrdinaryAnthropicOpenAIAccounts(ctx, filtered, groupID, platform, hasForcePlatform)
 		return s.filterAccountsBySchedulingThreshold(ctx, filtered), useMixed, nil
 	}
 
@@ -1333,6 +1335,9 @@ func (s *GatewayService) gatewaySchedulingPlatformMatchesAccount(ctx context.Con
 	if GenericCompositePoolActive(ctx) {
 		return s.gatewayCompositePoolAllowsAccount(ctx, account)
 	}
+	if useMixed && platform == PlatformAnthropic && account != nil && account.Platform == PlatformOpenAI {
+		return ordinaryAnthropicOpenAIAccount(ordinaryAnthropicOpenAISelectionGroup(ctx), account)
+	}
 	return s.isAccountAllowedForPlatform(account, platform, useMixed)
 }
 
@@ -1367,6 +1372,11 @@ func (s *GatewayService) isAccountSchedulableForSelection(account *Account) bool
 func (s *GatewayService) isAccountSchedulableForModelSelection(ctx context.Context, account *Account, requestedModel string) bool {
 	if account == nil {
 		return false
+	}
+	if account.Platform == PlatformOpenAI {
+		if group := ordinaryAnthropicOpenAISelectionGroup(ctx); group != nil {
+			requestedModel = s.ordinaryAnthropicMessagesChannelModel(ctx, group.ID, requestedModel)
+		}
 	}
 	return account.IsSchedulableForModelWithContext(ctx, requestedModel)
 }
@@ -2398,7 +2408,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 							markStickySelectionCleared(ctx)
 						}
 						if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) {
-							if account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()) {
+							if s.gatewaySchedulingPlatformMatchesAccount(ctx, account, nativePlatform, true) {
 								if s.debugModelRoutingEnabled() {
 									logger.LegacyPrintf("service.gateway", "[ModelRoutingDebug] legacy mixed routed sticky hit: group_id=%v model=%s session=%s account=%d", derefGroupID(groupID), requestedModel, shortSessionHash(sessionHash), accountID)
 								}
@@ -2523,7 +2533,7 @@ func (s *GatewayService) selectAccountWithMixedScheduling(ctx context.Context, g
 						markStickySelectionCleared(ctx)
 					}
 					if !clearSticky && s.isGatewayAccountProfitEligible(ctx, account) && s.isAccountInGroup(account, groupID) && (requestedModel == "" || s.isModelSupportedByAccountWithContext(ctx, account, requestedModel)) && s.isAccountSchedulableForModelSelection(ctx, account, requestedModel) && s.isAccountSchedulableForQuota(account) && s.isAccountSchedulableForWindowCost(ctx, account, true) && s.isAccountSchedulableForRPM(ctx, account, true) && !s.isStickyAccountUpstreamRestricted(ctx, groupID, account, requestedModel) {
-						if account.Platform == nativePlatform || (account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled()) {
+						if s.gatewaySchedulingPlatformMatchesAccount(ctx, account, nativePlatform, true) {
 							return account, nil
 						}
 					}
@@ -2899,6 +2909,12 @@ func compositeMixedSchedulingExpandedAccount(ctx context.Context, account *Accou
 // isModelSupportedByAccountWithContext 根据账户平台检查模型支持（带 context）
 // 对于 Antigravity 平台，会先获取映射后的最终模型名（包括 thinking 后缀）再检查支持
 func (s *GatewayService) isModelSupportedByAccountWithContext(ctx context.Context, account *Account, requestedModel string) bool {
+	if account.Platform == PlatformOpenAI {
+		if group := ordinaryAnthropicOpenAISelectionGroup(ctx); group != nil {
+			return ordinaryAnthropicOpenAIAccount(group, account) &&
+				ordinaryAnthropicOpenAIModel(account, s.ordinaryAnthropicMessagesChannelModel(ctx, group.ID, requestedModel))
+		}
+	}
 	if source, ok := CompositeRouteSourceFromContext(ctx); ok && source == CompositeRouteSourceAccount && !compositeMixedSchedulingExpandedAccount(ctx, account) {
 		if publicModel, modelOK := RequestedPublicModelFromContext(ctx); modelOK && !CompositeAccountMeetsClaimTier(ctx, account, publicModel) {
 			return false

@@ -27,6 +27,10 @@ func (r *openAIWSIngressCapacityShedRepo) SetRateLimited(context.Context, int64,
 	return nil
 }
 
+func (r *openAIWSIngressCapacityShedRepo) SetOverloaded(context.Context, int64, time.Time) error {
+	return nil
+}
+
 func (r *openAIWSIngressCapacityShedRepo) UpdateExtra(context.Context, int64, map[string]any) error {
 	return nil
 }

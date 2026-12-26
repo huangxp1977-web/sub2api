@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Wei-Shaw/sub2api/internal/pkg/apicompat"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -737,6 +738,7 @@ func TestBufferedCompat_ItemsOfOneOutputIndexKeepTheirOwnEvents(t *testing.T) {
 // The signature of a reasoning item may be on its added event only; the item is
 // kept for it even without text, as the streaming path keeps it.
 func TestBufferedCompat_ReasoningSignatureOnAddedEventIsKept(t *testing.T) {
+	enc := apicompat.EncodeResponsesReasoningSignature("openai", "ENC")
 	cases := []struct {
 		name, sse string
 		want      []string
@@ -745,10 +747,10 @@ func TestBufferedCompat_ReasoningSignatureOnAddedEventIsKept(t *testing.T) {
 			`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"ENC"}}`,
 			`{"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"plan"}`,
 			`{"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"plan"}]}}`,
-			bufferedHostedItemsCompleted), []string{`thinking "plan" ENC`}},
+			bufferedHostedItemsCompleted), []string{`thinking "plan" ` + enc}},
 		{"added event only", bufferedItemsSSE(bufferedHostedItemsCreated,
 			`{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"ENC"}}`,
-			bufferedHostedItemsCompleted), []string{`thinking "" ENC`}},
+			bufferedHostedItemsCompleted), []string{`thinking "" ` + enc}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

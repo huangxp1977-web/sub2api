@@ -19,6 +19,8 @@ import (
 
 // userRepoStubForGroupUpdate implements UserRepository for AdminUpdateAPIKeyGroupID tests.
 type userRepoStubForGroupUpdate struct {
+	user           *User
+	getErr         error
 	addGroupErr    error
 	addGroupCalled bool
 	addedUserID    int64
@@ -36,8 +38,15 @@ func (s *userRepoStubForGroupUpdate) Create(context.Context, *User) error { pani
 func (s *userRepoStubForGroupUpdate) CreateWithEmailAliasGuard(context.Context, *User) error {
 	panic("unexpected")
 }
-func (s *userRepoStubForGroupUpdate) GetByID(context.Context, int64) (*User, error) {
-	panic("unexpected")
+func (s *userRepoStubForGroupUpdate) GetByID(_ context.Context, id int64) (*User, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	if s.user != nil {
+		clone := *s.user
+		return &clone, nil
+	}
+	return &User{ID: id, Status: StatusActive}, nil
 }
 func (s *userRepoStubForGroupUpdate) GetByEmail(context.Context, string) (*User, error) {
 	panic("unexpected")
@@ -131,30 +140,45 @@ func (s *userRepoStubForGroupUpdate) RemoveGroupFromUserAllowedGroups(context.Co
 
 // apiKeyRepoStubForGroupUpdate implements APIKeyRepository for AdminUpdateAPIKeyGroupID tests.
 type apiKeyRepoStubForGroupUpdate struct {
-	key       *APIKey
-	getErr    error
-	updateErr error
-	updated   *APIKey // captures what was passed to Update
+	key           *APIKey
+	getErr        error
+	getCalled     bool
+	createErr     error
+	created       *APIKey // captures what was passed to Create
+	updateErr     error
+	updated       *APIKey // captures what was passed to Update
+	updatedFields APIKeyUpdateFields
 }
 
 func (s *apiKeyRepoStubForGroupUpdate) GetByID(_ context.Context, _ int64) (*APIKey, error) {
+	s.getCalled = true
 	if s.getErr != nil {
 		return nil, s.getErr
 	}
 	clone := *s.key
 	return &clone, nil
 }
-func (s *apiKeyRepoStubForGroupUpdate) Update(_ context.Context, key *APIKey, _ APIKeyUpdateFields) error {
+func (s *apiKeyRepoStubForGroupUpdate) Update(_ context.Context, key *APIKey, fields APIKeyUpdateFields) error {
 	if s.updateErr != nil {
 		return s.updateErr
 	}
 	clone := *key
 	s.updated = &clone
+	s.updatedFields = fields
 	return nil
 }
 
-// Unused methods – panic on unexpected call.
-func (s *apiKeyRepoStubForGroupUpdate) Create(context.Context, *APIKey) error { panic("unexpected") }
+func (s *apiKeyRepoStubForGroupUpdate) Create(_ context.Context, key *APIKey) error {
+	if s.createErr != nil {
+		return s.createErr
+	}
+	if key.ID == 0 {
+		key.ID = 101
+	}
+	clone := *key
+	s.created = &clone
+	return nil
+}
 func (s *apiKeyRepoStubForGroupUpdate) GetKeyAndOwnerID(context.Context, int64) (string, int64, error) {
 	panic("unexpected")
 }
@@ -564,4 +588,271 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_Unbind_NoAllowedGroupUpdate(t *te
 	// 解绑时不修改 allowed_groups
 	require.False(t, userRepo.addGroupCalled)
 	require.False(t, got.AutoGrantedGroupAccess)
+}
+
+// ---------------------------------------------------------------------------
+// Tests: AdminCreateUserAPIKey & AdminUpdateAPIKeyIPWhitelist
+// ---------------------------------------------------------------------------
+
+func TestAdminService_AdminCreateUserAPIKey_AllowsPortalKeyHiddenGroup(t *testing.T) {
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{}
+	userRepo := &userRepoStubForGroupUpdate{user: &User{ID: 42, Status: StatusActive}}
+	groupRepo := &groupRepoStubForGroupUpdate{group: &Group{
+		ID:               7,
+		Name:             "t3-claude",
+		Status:           StatusActive,
+		SubscriptionType: SubscriptionTypeSubscription,
+		PortalKeyHidden:  true,
+	}}
+	userSubRepo := &userSubRepoStubForGroupUpdate{
+		getActiveSub: &UserSubscription{ID: 11, UserID: 42, GroupID: 7},
+	}
+	cache := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		apiKeyRepo:           apiKeyRepo,
+		userRepo:             userRepo,
+		groupRepo:            groupRepo,
+		userSubRepo:          userSubRepo,
+		authCacheInvalidator: cache,
+	}
+
+	gid := int64(7)
+	days := 30
+	created, err := svc.AdminCreateUserAPIKey(context.Background(), 42, AdminCreateUserAPIKeyInput{
+		Name:          "t3-ccr-claude-20261224",
+		GroupID:       &gid,
+		IPWhitelist:   []string{"108.174.192.208"},
+		Quota:         100,
+		ExpiresInDays: &days,
+		RateLimit5h:   10,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.NotEmpty(t, created.Key)
+	require.True(t, len(created.Key) > 3 && created.Key[:3] == "sk-", "expected sk- prefixed key, got %q", created.Key)
+	require.Equal(t, int64(42), created.UserID)
+	require.Equal(t, "t3-ccr-claude-20261224", created.Name)
+	require.Equal(t, []string{"108.174.192.208"}, created.IPWhitelist)
+	require.NotNil(t, created.GroupID)
+	require.Equal(t, int64(7), *created.GroupID)
+	require.NotNil(t, created.Group)
+	require.True(t, created.Group.PortalKeyHidden)
+	require.NotNil(t, created.ExpiresAt)
+	require.NotNil(t, apiKeyRepo.created)
+	require.Equal(t, []string{"108.174.192.208"}, apiKeyRepo.created.IPWhitelist)
+	require.Equal(t, []string{created.Key}, cache.keys)
+	require.True(t, userSubRepo.called)
+	require.False(t, userRepo.addGroupCalled)
+}
+
+func TestAdminService_AdminCreateUserAPIKey_ValidationErrors(t *testing.T) {
+	intPtr := func(v int) *int { return &v }
+
+	tests := []struct {
+		name       string
+		input      AdminCreateUserAPIKeyInput
+		userRepo   *userRepoStubForGroupUpdate
+		groupRepo  *groupRepoStubForGroupUpdate
+		subRepo    *userSubRepoStubForGroupUpdate
+		wantStatus int
+		wantReason string
+	}{
+		{
+			name:       "empty name",
+			input:      AdminCreateUserAPIKeyInput{Name: "   "},
+			wantStatus: 400,
+		},
+		{
+			name:       "invalid ip whitelist",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", IPWhitelist: []string{"bad-ip"}},
+			wantStatus: 400,
+			wantReason: "INVALID_IP_PATTERN",
+		},
+		{
+			name:       "invalid ip blacklist",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", IPBlacklist: []string{"999.0.0.1/99"}},
+			wantStatus: 400,
+			wantReason: "INVALID_IP_PATTERN",
+		},
+		{
+			name:       "negative quota",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", Quota: -1},
+			wantStatus: 400,
+			wantReason: "API_KEY_LIMIT_INVALID",
+		},
+		{
+			name:       "negative rate limit",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", RateLimit5h: -0.5},
+			wantStatus: 400,
+			wantReason: "API_KEY_LIMIT_INVALID",
+		},
+		{
+			name:       "non-positive expires_in_days",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", ExpiresInDays: intPtr(0)},
+			wantStatus: 400,
+			wantReason: "API_KEY_EXPIRY_INVALID",
+		},
+		{
+			name:       "non-positive group_id",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", GroupID: int64Ptr(0)},
+			wantStatus: 400,
+			wantReason: "INVALID_GROUP_ID",
+		},
+		{
+			name:       "user not found",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1"},
+			userRepo:   &userRepoStubForGroupUpdate{getErr: ErrUserNotFound},
+			wantStatus: 404,
+		},
+		{
+			name:       "group not found",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", GroupID: int64Ptr(99)},
+			groupRepo:  &groupRepoStubForGroupUpdate{getErr: ErrGroupNotFound},
+			wantStatus: 404,
+		},
+		{
+			name:       "group disabled",
+			input:      AdminCreateUserAPIKeyInput{Name: "k1", GroupID: int64Ptr(5)},
+			groupRepo:  &groupRepoStubForGroupUpdate{group: &Group{ID: 5, Status: StatusDisabled}},
+			wantStatus: 400,
+			wantReason: "GROUP_NOT_ACTIVE",
+		},
+		{
+			name:  "subscription group without active subscription",
+			input: AdminCreateUserAPIKeyInput{Name: "k1", GroupID: int64Ptr(7)},
+			groupRepo: &groupRepoStubForGroupUpdate{group: &Group{
+				ID:               7,
+				Status:           StatusActive,
+				SubscriptionType: SubscriptionTypeSubscription,
+				PortalKeyHidden:  true,
+			}},
+			subRepo:    &userSubRepoStubForGroupUpdate{getActiveErr: ErrSubscriptionNotFound},
+			wantStatus: 400,
+			wantReason: "SUBSCRIPTION_REQUIRED",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			apiKeyRepo := &apiKeyRepoStubForGroupUpdate{}
+			userRepo := tc.userRepo
+			if userRepo == nil {
+				userRepo = &userRepoStubForGroupUpdate{user: &User{ID: 42, Status: StatusActive}}
+			}
+			groupRepo := tc.groupRepo
+			if groupRepo == nil {
+				groupRepo = &groupRepoStubForGroupUpdate{group: &Group{ID: 1, Status: StatusActive}}
+			}
+			cache := &authCacheInvalidatorStub{}
+			svc := &adminServiceImpl{
+				apiKeyRepo:           apiKeyRepo,
+				userRepo:             userRepo,
+				groupRepo:            groupRepo,
+				userSubRepo:          tc.subRepo,
+				authCacheInvalidator: cache,
+			}
+
+			_, err := svc.AdminCreateUserAPIKey(context.Background(), 42, tc.input)
+			require.Error(t, err)
+			status, _ := infraerrors.ToHTTP(err)
+			require.Equal(t, tc.wantStatus, status)
+			if tc.wantReason != "" {
+				require.Equal(t, tc.wantReason, infraerrors.Reason(err))
+			}
+			require.Nil(t, apiKeyRepo.created, "apiKeyRepo.Create must not be called on validation error")
+			require.Empty(t, cache.keys)
+		})
+	}
+}
+
+func TestAdminService_AdminCreateUserAPIKey_ExclusiveStandardAutoGrants(t *testing.T) {
+	apiKeyRepo := &apiKeyRepoStubForGroupUpdate{}
+	userRepo := &userRepoStubForGroupUpdate{user: &User{ID: 42, Status: StatusActive}}
+	groupRepo := &groupRepoStubForGroupUpdate{group: &Group{
+		ID:               10,
+		Name:             "ExclusiveStd",
+		Status:           StatusActive,
+		IsExclusive:      true,
+		SubscriptionType: SubscriptionTypeStandard,
+		PortalKeyHidden:  true,
+	}}
+	cache := &authCacheInvalidatorStub{}
+	svc := &adminServiceImpl{
+		apiKeyRepo:           apiKeyRepo,
+		userRepo:             userRepo,
+		groupRepo:            groupRepo,
+		authCacheInvalidator: cache,
+	}
+
+	created, err := svc.AdminCreateUserAPIKey(context.Background(), 42, AdminCreateUserAPIKeyInput{
+		Name:    "exclusive-key",
+		GroupID: int64Ptr(10),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, created)
+	require.True(t, userRepo.addGroupCalled)
+	require.Equal(t, int64(42), userRepo.addedUserID)
+	require.Equal(t, int64(10), userRepo.addedGroupID)
+	require.NotNil(t, apiKeyRepo.created)
+	require.Equal(t, []string{created.Key}, cache.keys)
+}
+
+func TestAdminService_AdminUpdateAPIKeyIPWhitelist_SetAndClear(t *testing.T) {
+	t.Run("set whitelist persists and invalidates cache", func(t *testing.T) {
+		existing := &APIKey{
+			ID:          10,
+			Key:         "sk-existing",
+			IPWhitelist: nil,
+			IPBlacklist: []string{"10.0.0.1"},
+		}
+		apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+		cache := &authCacheInvalidatorStub{}
+		svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, authCacheInvalidator: cache}
+
+		updated, err := svc.AdminUpdateAPIKeyIPWhitelist(context.Background(), 10, []string{"108.174.192.208"})
+		require.NoError(t, err)
+		require.Equal(t, []string{"108.174.192.208"}, updated.IPWhitelist)
+		require.Equal(t, []string{"10.0.0.1"}, updated.IPBlacklist)
+		require.NotNil(t, apiKeyRepo.updated)
+		require.Equal(t, []string{"108.174.192.208"}, apiKeyRepo.updated.IPWhitelist)
+		require.True(t, apiKeyRepo.updatedFields.IPRules)
+		require.Equal(t, []string{"sk-existing"}, cache.keys)
+	})
+
+	t.Run("clear whitelist with empty slice persists and invalidates cache", func(t *testing.T) {
+		existing := &APIKey{
+			ID:          10,
+			Key:         "sk-existing",
+			IPWhitelist: []string{"108.174.192.208"},
+			IPBlacklist: []string{"10.0.0.1"},
+		}
+		apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+		cache := &authCacheInvalidatorStub{}
+		svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, authCacheInvalidator: cache}
+
+		updated, err := svc.AdminUpdateAPIKeyIPWhitelist(context.Background(), 10, []string{})
+		require.NoError(t, err)
+		require.Empty(t, updated.IPWhitelist)
+		require.Equal(t, []string{"10.0.0.1"}, updated.IPBlacklist)
+		require.NotNil(t, apiKeyRepo.updated)
+		require.Empty(t, apiKeyRepo.updated.IPWhitelist)
+		require.True(t, apiKeyRepo.updatedFields.IPRules)
+		require.Equal(t, []string{"sk-existing"}, cache.keys)
+	})
+
+	t.Run("invalid cidr returns 400 without calling repo or invalidating cache", func(t *testing.T) {
+		existing := &APIKey{ID: 10, Key: "sk-existing", IPWhitelist: []string{"1.2.3.4"}}
+		apiKeyRepo := &apiKeyRepoStubForGroupUpdate{key: existing}
+		cache := &authCacheInvalidatorStub{}
+		svc := &adminServiceImpl{apiKeyRepo: apiKeyRepo, authCacheInvalidator: cache}
+
+		_, err := svc.AdminUpdateAPIKeyIPWhitelist(context.Background(), 10, []string{"not-an-ip/99"})
+		require.Error(t, err)
+		status, _ := infraerrors.ToHTTP(err)
+		require.Equal(t, 400, status)
+		require.Equal(t, "INVALID_IP_PATTERN", infraerrors.Reason(err))
+		require.False(t, apiKeyRepo.getCalled)
+		require.Nil(t, apiKeyRepo.updated)
+		require.Empty(t, cache.keys)
+	})
 }

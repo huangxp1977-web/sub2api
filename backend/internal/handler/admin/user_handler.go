@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
 	"github.com/Wei-Shaw/sub2api/internal/handler/quotaview"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/adminaccess"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/ip"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -461,6 +462,93 @@ func (h *UserHandler) GetUserAPIKeys(c *gin.Context) {
 		out = append(out, *dto.APIKeyFromService(&keys[i]))
 	}
 	response.Paginated(c, out, total, page, pageSize)
+}
+
+// AdminCreateUserAPIKeyRequest represents admin create API key request for a user.
+type AdminCreateUserAPIKeyRequest struct {
+	Name          string   `json:"name" binding:"required"`
+	GroupID       *int64   `json:"group_id"`
+	IPWhitelist   []string `json:"ip_whitelist"`
+	IPBlacklist   []string `json:"ip_blacklist"`
+	Quota         *float64 `json:"quota"`
+	ExpiresInDays *int     `json:"expires_in_days"`
+	RateLimit5h   *float64 `json:"rate_limit_5h"`
+	RateLimit1d   *float64 `json:"rate_limit_1d"`
+	RateLimit7d   *float64 `json:"rate_limit_7d"`
+}
+
+func validateAdminAPIKeyLimit(v *float64) bool {
+	if v == nil {
+		return true
+	}
+	return !math.IsNaN(*v) && !math.IsInf(*v, 0) && *v >= 0
+}
+
+// CreateUserAPIKey handles creating an API key for a user on behalf of an admin.
+// POST /api/v1/admin/users/:id/api-keys
+func (h *UserHandler) CreateUserAPIKey(c *gin.Context) {
+	userID, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil || userID <= 0 {
+		response.BadRequest(c, "Invalid user ID")
+		return
+	}
+
+	var req AdminCreateUserAPIKeyRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		response.BadRequest(c, "Invalid request: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Name) == "" {
+		response.BadRequest(c, "Invalid request: name is required")
+		return
+	}
+	if !validateAdminAPIKeyLimit(req.Quota) ||
+		!validateAdminAPIKeyLimit(req.RateLimit5h) ||
+		!validateAdminAPIKeyLimit(req.RateLimit1d) ||
+		!validateAdminAPIKeyLimit(req.RateLimit7d) ||
+		(req.ExpiresInDays != nil && *req.ExpiresInDays <= 0) {
+		response.BadRequest(c, "Invalid request: numeric limits must be finite and non-negative, and expires_in_days must be greater than zero")
+		return
+	}
+	if len(req.IPWhitelist) > 0 {
+		if invalid := ip.ValidateIPPatterns(req.IPWhitelist); len(invalid) > 0 {
+			response.ErrorFrom(c, fmt.Errorf("%w: %v", service.ErrInvalidIPPattern, invalid))
+			return
+		}
+	}
+	if len(req.IPBlacklist) > 0 {
+		if invalid := ip.ValidateIPPatterns(req.IPBlacklist); len(invalid) > 0 {
+			response.ErrorFrom(c, fmt.Errorf("%w: %v", service.ErrInvalidIPPattern, invalid))
+			return
+		}
+	}
+
+	input := service.AdminCreateUserAPIKeyInput{
+		Name:          req.Name,
+		GroupID:       req.GroupID,
+		IPWhitelist:   req.IPWhitelist,
+		IPBlacklist:   req.IPBlacklist,
+		ExpiresInDays: req.ExpiresInDays,
+	}
+	if req.Quota != nil {
+		input.Quota = *req.Quota
+	}
+	if req.RateLimit5h != nil {
+		input.RateLimit5h = *req.RateLimit5h
+	}
+	if req.RateLimit1d != nil {
+		input.RateLimit1d = *req.RateLimit1d
+	}
+	if req.RateLimit7d != nil {
+		input.RateLimit7d = *req.RateLimit7d
+	}
+
+	apiKey, err := h.adminService.AdminCreateUserAPIKey(c.Request.Context(), userID, input)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, dto.APIKeyFromService(apiKey))
 }
 
 // GetUserUsage handles getting user's usage statistics

@@ -142,6 +142,7 @@ type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
 	SetName, SetNotes                               bool
+	PreserveOpenAIAnthropicMessages                 bool
 }
 
 type AccountBillingSettingsRepository interface {
@@ -229,6 +230,9 @@ func NewAccountService(accountRepo AccountRepository, groupRepo GroupRepository,
 
 // Create 创建账号
 func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (*Account, error) {
+	if err := ValidateOpenAIAnthropicMessagesExtra(req.Platform, req.Extra); err != nil {
+		return nil, err
+	}
 	if req.Platform == PlatformTypeSafe && req.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -267,6 +271,9 @@ func (s *AccountService) Create(ctx context.Context, req CreateAccountRequest) (
 		return nil, err
 	}
 
+	if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, account, req.GroupIDs); err != nil {
+		return nil, err
+	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, fmt.Errorf("create account: %w", err)
 	}
@@ -359,6 +366,10 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		for key, value := range *req.Extra {
 			extra[key] = value
 		}
+		if err := ValidateOpenAIAnthropicMessagesExtra(account.Platform, extra); err != nil {
+			return nil, err
+		}
+		preserveOpenAIAnthropicMessagesExtra(account, extra)
 		delete(extra, OllamaCloudUsageSessionExtraKey)
 		delete(extra, OllamaCloudUsageAutoRefreshExtraKey)
 		delete(extra, OllamaCloudUsageSnapshotExtraKey)
@@ -406,8 +417,25 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		}
 	}
 
-	// 执行更新
-	if err := s.accountRepo.Update(ctx, account); err != nil {
+	var bridgeFlagChanged bool
+	if req.Extra != nil {
+		_, bridgeFlagChanged = (*req.Extra)[OpenAIAnthropicMessagesEnabledKey]
+	}
+	if req.GroupIDs != nil || bridgeFlagChanged {
+		if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, account, effectiveOrdinaryMessagesBindings(account, req.GroupIDs)); err != nil {
+			return nil, err
+		}
+	}
+
+	// Execute the update; omitted opt-in values come from the locked row.
+	if updater, ok := s.accountRepo.(AccountBillingSettingsRepository); ok && account.Platform == PlatformOpenAI && !bridgeFlagChanged {
+		err = updater.UpdateWithAccountBillingSettings(ctx, account, AccountBillingSettingsUpdate{
+			RateMultiplier: account.RateMultiplier, SetName: true, SetNotes: true, PreserveOpenAIAnthropicMessages: true,
+		})
+	} else {
+		err = s.accountRepo.Update(ctx, account)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("update account: %w", err)
 	}
 

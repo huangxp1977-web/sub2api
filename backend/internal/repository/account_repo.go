@@ -736,6 +736,22 @@ func lockAndMergeAccountProbeExtra(
 	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
+	if settings.PreserveOpenAIAnthropicMessages && account.Platform == service.PlatformOpenAI {
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		var raw []byte
+		if err := scanSingleRow(ctx, client, `SELECT extra -> 'openai_anthropic_messages_enabled' FROM accounts WHERE id = $1`, []any{account.ID}, &raw); err != nil {
+			return nil, err
+		}
+		delete(extra, service.OpenAIAnthropicMessagesEnabledKey)
+		switch string(raw) {
+		case "true":
+			extra[service.OpenAIAnthropicMessagesEnabledKey] = true
+		case "false":
+			extra[service.OpenAIAnthropicMessagesEnabledKey] = false
+		}
+	}
 	for _, key := range []string{
 		service.UpstreamBillingProbeEnabledExtraKey,
 		service.UpstreamBillingRateSyncEnabledExtraKey,

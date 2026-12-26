@@ -130,6 +130,21 @@ func rejectGeminiAccountOnAnthropicChain(account *Account) error {
 	return nil
 }
 
+type messagesPublicModelKey struct{}
+
+// ForwardMessages keeps the ingress display name separate from per-attempt routing and billing.
+func (s *GatewayService) ForwardMessages(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest, publicModel string) (*ForwardResult, error) {
+	return s.Forward(context.WithValue(ctx, messagesPublicModelKey{}, publicModel), c, account, parsed)
+}
+
+func messagesPublicResponseModel(ctx context.Context, status int) (string, bool) {
+	model, messages := ctx.Value(messagesPublicModelKey{}).(string)
+	if status < http.StatusOK || status >= http.StatusMultipleChoices {
+		model = ""
+	}
+	return model, messages
+}
+
 func (s *GatewayService) Forward(ctx context.Context, c *gin.Context, account *Account, parsed *ParsedRequest) (result *ForwardResult, err error) {
 	startTime := time.Now()
 	if parsed == nil {
@@ -1060,6 +1075,11 @@ func billingModelForRestriction(source, requestedModel, channelMappedModel strin
 func (s *GatewayService) isUpstreamModelRestrictedByChannel(ctx context.Context, groupID int64, account *Account, requestedModel string) bool {
 	if s.channelService == nil || account == nil {
 		return false
+	}
+	if account.Platform == PlatformOpenAI && ordinaryAnthropicOpenAIGroup(ctx, groupID) != nil {
+		channelModel := s.ordinaryAnthropicMessagesChannelModel(ctx, groupID, requestedModel)
+		mapped := resolveOpenAIForwardModel(account, NormalizeOpenAICompatRequestedModel(channelModel), "")
+		return s.channelService.IsModelRestricted(ctx, groupID, normalizeOpenAIModelForUpstream(account, mapped))
 	}
 	if GenericCompositePoolActive(ctx) && account.Platform != "" {
 		ctx = WithResolvedTargetPlatform(ctx, account.Platform)

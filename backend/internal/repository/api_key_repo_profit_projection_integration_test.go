@@ -30,6 +30,10 @@ func TestGetByKeyForAuthCarriesProfitControlProjection(t *testing.T) {
 		ProfitSafetyBuffer:   0.05,
 		RequirePrivacySet:    true,
 	})
+	// The shared fixture builder does not persist this policy field.
+	persisted, err := integrationEntClient.Group.UpdateOneID(group.ID).SetRequireOauthOnly(true).Save(ctx)
+	require.NoError(t, err)
+	require.True(t, persisted.RequireOauthOnly)
 	user := mustCreateUser(t, integrationEntClient, &service.User{
 		Email: fmt.Sprintf("profit-proj-%d@example.com", suffix), Concurrency: 5,
 	})
@@ -60,4 +64,5 @@ func TestGetByKeyForAuthCarriesProfitControlProjection(t *testing.T) {
 	require.InDelta(t, 0.05, got.Group.ProfitSafetyBuffer, 1e-9)
 	// OpenAI 选号从认证分组读取隐私门，漏列会放行未设置隐私的账号。
 	require.True(t, got.Group.RequirePrivacySet, "require_privacy_set 必须进入认证投影")
+	require.True(t, got.Group.RequireOAuthOnly, "OAuth-only must be carried by the auth projection")
 }

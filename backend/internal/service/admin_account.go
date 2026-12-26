@@ -347,6 +347,9 @@ func (s *adminServiceImpl) DuplicateAccount(ctx context.Context, id int64, actor
 	if err := validateOllamaCloudAccountModelPricingGate(s.billingService, duplicate); err != nil {
 		return nil, err
 	}
+	if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, duplicate, groupIDs); err != nil {
+		return nil, err
+	}
 	if s.accountDuplicateRepo == nil {
 		return nil, errors.New("account duplicate repository is not configured")
 	}
@@ -491,6 +494,9 @@ func normalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(platform, accountType
 // Grok media eligibility helpers live in account_grok_media_eligibility.go.
 
 func buildAccountForCreate(input *CreateAccountInput, accountExtra map[string]any) (*Account, error) {
+	if err := ValidateOpenAIAnthropicMessagesExtra(input.Platform, accountExtra); err != nil {
+		return nil, err
+	}
 	if input.Platform == PlatformTypeSafe && input.Type != AccountTypeAPIKey {
 		return nil, errors.New("typesafe accounts only support apikey credentials")
 	}
@@ -642,6 +648,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	if err := s.ValidateAccountGroupBindings(ctx, groupIDs); err != nil {
 		return nil, err
 	}
+	if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, account, groupIDs); err != nil {
+		return nil, err
+	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
 		return nil, err
 	}
@@ -721,6 +730,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err != nil {
 			return nil, err
 		}
+		if err := ValidateOpenAIAnthropicMessagesExtra(account.Platform, normalizedExtra); err != nil {
+			return nil, err
+		}
+		preserveOpenAIAnthropicMessagesExtra(account, normalizedExtra)
 		if err := ValidateUpstreamRequestIDHeaderExtra(normalizedExtra); err != nil {
 			return nil, err
 		}
@@ -1011,12 +1024,19 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		if err := s.ValidateAccountGroupBindings(ctx, *input.GroupIDs); err != nil {
 			return nil, err
 		}
-
 		// 检查混合渠道风险（除非用户已确认）
 		if !input.SkipMixedChannelCheck {
 			if err := s.checkMixedChannelRisk(ctx, account.ID, account.Platform, *input.GroupIDs); err != nil {
 				return nil, err
 			}
+		}
+	}
+
+	_, bridgeFlagChanged := input.Extra[OpenAIAnthropicMessagesEnabledKey]
+	if input.GroupIDs != nil || bridgeFlagChanged || input.Type != "" {
+		groupIDs := effectiveOrdinaryMessagesBindings(account, input.GroupIDs)
+		if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, account, groupIDs); err != nil {
+			return nil, err
 		}
 	}
 
@@ -1047,6 +1067,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 				ProbeEnabled: requestedProbeEnabledUpdate, RateSyncEnabled: requestedRateSyncEnabledUpdate,
 				GroupSyncEnabled: groupSyncUpdate, RateMultiplier: input.RateMultiplier,
 				SetName: input.Name != "", SetNotes: input.Notes != nil,
+				PreserveOpenAIAnthropicMessages: account.Platform == PlatformOpenAI && !bridgeFlagChanged,
 			},
 		); err != nil {
 			return nil, err
@@ -1126,6 +1147,20 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 		}
 		loadedAccount = account
 		return loadedAccount, nil
+	}
+	if _, supplied := updates[OpenAIAnthropicMessagesEnabledKey]; supplied {
+		account, err := loadAccount()
+		if err != nil {
+			return err
+		}
+		if err := ValidateOpenAIAnthropicMessagesExtra(account.Platform, updates); err != nil {
+			return err
+		}
+		next := *account
+		next.Extra = mergeMap(mergeMap(nil, account.Extra), updates)
+		if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, &next, effectiveOrdinaryMessagesBindings(account, nil)); err != nil {
+			return err
+		}
 	}
 	if _, exists := updates[openAILongContextBillingEnabledKey]; exists {
 		account, err := loadAccount()
@@ -1225,12 +1260,14 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	}
 
 	needMixedChannelCheck := input.GroupIDs != nil && !input.SkipMixedChannelCheck
+	_, bridgeFlagChanged := input.Extra[OpenAIAnthropicMessagesEnabledKey]
+	needBridgeBindingCheck := input.GroupIDs != nil || bridgeFlagChanged
 
 	// 预取所有目标账号，供凭据守卫/代理守卫/混合渠道检查/ollama_cloud 保存期门禁共用，
 	// 避免多次 DB 查询。ollama_cloud 门禁需要读到「变更后状态」（credentials/extra 合并、
 	// status/schedulable 切换），所以携带这些输入时也必须预取。
 	var cachedTargets []*Account
-	if len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil || input.Schedulable != nil || input.Status != "" || len(input.Extra) > 0 {
+	if len(input.Credentials) > 0 || input.ProxyID != nil || needMixedChannelCheck || needBridgeBindingCheck || openAISettings.any() || input.ProbeEnabled != nil || input.RateMultiplier != nil || input.Schedulable != nil || input.Status != "" || len(input.Extra) > 0 {
 		loaded, err := s.accountRepo.GetByIDs(ctx, input.AccountIDs)
 		if err != nil {
 			return nil, err
@@ -1241,6 +1278,25 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *BulkUp
 	for _, account := range cachedTargets {
 		if account != nil {
 			targetsByID[account.ID] = account
+		}
+	}
+	if needBridgeBindingCheck {
+		groups := &ordinaryMessagesGroupCache{repo: s.groupRepo, groups: make(map[int64]*Group)}
+		for _, account := range cachedTargets {
+			if account == nil || account.Platform != PlatformOpenAI {
+				continue
+			}
+			if err := ValidateOpenAIAnthropicMessagesExtra(account.Platform, input.Extra); err != nil {
+				return nil, err
+			}
+			next := *account
+			if bridgeFlagChanged {
+				next.Extra = mergeMap(mergeMap(nil, account.Extra), input.Extra)
+			}
+			groupIDs := effectiveOrdinaryMessagesBindings(account, input.GroupIDs)
+			if err := validateOrdinaryAnthropicOpenAIBindings(ctx, groups, &next, groupIDs); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if openAISettings.any() {
@@ -1734,7 +1790,22 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 			}
 		}
 	} else if len(parent.GroupIDs) > 0 {
-		groupIDs = append([]int64(nil), parent.GroupIDs...)
+		if s.groupRepo == nil {
+			return nil, errors.New("group repository not configured")
+		}
+		// An inherited binding is new for the shadow, which has no Messages opt-in.
+		for _, id := range parent.GroupIDs {
+			group, err := s.groupRepo.GetByIDLite(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if group == nil {
+				return nil, ErrGroupNotFound
+			}
+			if group.Platform != PlatformAnthropic {
+				groupIDs = append(groupIDs, id)
+			}
+		}
 	} else if s.groupRepo != nil {
 		defaultGroupName := PlatformOpenAI + "-default"
 		if groups, gerr := s.groupRepo.ListActiveByPlatform(ctx, PlatformOpenAI); gerr == nil {
@@ -1788,6 +1859,12 @@ func (s *adminServiceImpl) CreateShadow(ctx context.Context, parentID int64, opt
 		Extra: map[string]any{
 			openAILongContextBillingEnabledKey: parent.IsOpenAILongContextBillingEnabled(),
 		},
+	}
+
+	if len(opts.GroupIDs) > 0 {
+		if err := validateOrdinaryAnthropicOpenAIBindings(ctx, s.groupRepo, shadow, groupIDs); err != nil {
+			return nil, err
+		}
 	}
 
 	// 5. 持久化（Create 填充 shadow.ID）。并发竞态:预查(步骤2)放行后另一请求抢先建成,本次会撞

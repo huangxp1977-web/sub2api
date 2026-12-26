@@ -18,6 +18,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/util/responseheaders"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 	"go.uber.org/zap"
 )
 
@@ -89,8 +90,12 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if err := json.Unmarshal(body, &anthropicReq); err != nil {
 		return nil, fmt.Errorf("parse anthropic request: %w", err)
 	}
+	var localStop *apicompat.AnthropicLocalStop
+	explicitTarget, hasExplicitTarget := ctx.Value(openAIAnthropicMessagesTargetKey{}).(OpenAIAnthropicMessagesTarget)
+	mixedBridge := hasExplicitTarget || ctx.Value(ordinaryAnthropicMessagesKey{}) != nil
+	directGPTBridge := mixedBridge && isDirectGPTMessagesAccount(account)
 	anthropicDigestReq := cloneAnthropicRequestForDigest(&anthropicReq)
-	originalModel := anthropicReq.Model
+	originalModel := ordinaryAnthropicMessagesPublicModel(ctx, anthropicReq.Model)
 	applyOpenAICompatModelNormalization(&anthropicReq)
 	normalizedModel := anthropicReq.Model
 	clientStream := anthropicReq.Stream // client's original stream preference
@@ -98,6 +103,29 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 2. Model mapping
 	billingModel := resolveOpenAIForwardModel(account, normalizedModel, defaultMappedModel)
 	upstreamModel := normalizeOpenAIModelForUpstream(account, billingModel)
+	if hasExplicitTarget {
+		if strings.TrimSpace(explicitTarget.billing) != "" {
+			billingModel = strings.TrimSpace(explicitTarget.billing)
+		}
+		if strings.TrimSpace(explicitTarget.upstream) != "" {
+			upstreamModel = strings.TrimSpace(explicitTarget.upstream)
+		}
+	}
+	directGPTBridge = directGPTBridge && isOpenAICodexGPTModel(upstreamModel)
+	if mixedBridge && account.Platform == PlatformOpenAI && !directGPTBridge && len(anthropicReq.StopSeqs) > 0 {
+		err := errors.New("stop_sequences is not supported by the OpenAI Responses bridge")
+		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+		return nil, err
+	}
+	if directGPTBridge {
+		var err error
+		localStop, err = apicompat.NewAnthropicLocalText(anthropicReq.StopSeqs, anthropicReq.MaxTokens)
+		if err != nil {
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+		anthropicReq.StopSeqs = nil // Responses cannot enforce the client's custom stop.
+	}
 	if err := validateGPT61RawEffort(body, upstreamModel); err != nil {
 		writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
@@ -154,9 +182,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	// 3. Convert Anthropic → Responses after compatibility-only replay guard.
 	anthropicReq.Model = upstreamModel
+	var signatureReplayPolicy apicompat.ReasoningSignatureReplayPolicy
+	if account != nil && account.Platform == PlatformOpenAI {
+		signatureReplayPolicy = apicompat.ResponsesReasoningSignatureReplayPolicyForSource(string(PlatformOpenAI))
+	}
 	responsesReq, err := apicompat.AnthropicToResponsesWithOptions(&anthropicReq, apicompat.AnthropicToResponsesOptions{
 		MinOutputTokens:                configuredMinOutputTokens(s.cfg),
 		DeferReasoningEffortValidation: true,
+		SignatureReplayPolicy:          signatureReplayPolicy,
+		RequireReasoningSummary:        account != nil && account.Platform == PlatformOpenAI,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("convert anthropic to responses: %w", err)
@@ -229,6 +263,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 4. Marshal Responses request body, then apply the ChatGPT/Codex transform.
+	nativeCodexBudget := false
 	responsesBody, err := json.Marshal(responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
@@ -278,6 +313,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
+		}
+		// The verified GPT Codex OAuth Messages bridge supports the native
+		// total generation budget. Keep the shared Codex strip rule for all
+		// other callers, and retain the original small client-side text cap.
+		if directGPTBridge && supportsNativeCodexMessagesBudget(account, upstreamModel) && anthropicReq.MaxTokens > 0 {
+			reqBody["max_output_tokens"] = max(16, anthropicReq.MaxTokens)
+			nativeCodexBudget = true
 		}
 		if codexResult.PromptCacheKey != "" {
 			promptCacheKey = codexResult.PromptCacheKey
@@ -330,6 +372,34 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			responsesBody = policyBody
 			if responsesReq.Reasoning != nil {
 				responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
+			}
+		}
+	}
+
+	// The caller may disable thinking on Messages; the selected Sol Codex
+	// endpoint does not support none. Use its lowest supported effort only
+	// on this bridge, after group mapping/denial, without requesting a summary.
+	if directGPTBridge && supportsNativeCodexMessagesBudget(account, upstreamModel) &&
+		anthropicReq.Thinking != nil && anthropicReq.Thinking.Type == "disabled" {
+		effort := gjson.GetBytes(responsesBody, "reasoning.effort").String()
+		if effort == "none" || effort == "minimal" {
+			if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
+				if ceiling, limited := reasoningEffortRank(policy.maxEffort); limited {
+					lowest, _ := reasoningEffortRank("low")
+					if ceiling < lowest {
+						ceilingErr := &ReasoningEffortOverLimitError{Requested: "low", Max: NormalizeMaxReasoningEffort(policy.maxEffort)}
+						MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+						writeAnthropicError(c, http.StatusForbidden, "forbidden_error", ceilingErr.Error())
+						return nil, ceilingErr
+					}
+				}
+			}
+			responsesBody, err = sjson.SetBytes(responsesBody, "reasoning.effort", "low")
+			if err != nil {
+				return nil, fmt.Errorf("set compatible Sol Messages reasoning effort: %w", err)
+			}
+			if responsesReq.Reasoning != nil {
+				responsesReq.Reasoning.Effort = "low"
 			}
 		}
 	}
@@ -571,10 +641,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	var result *OpenAIForwardResult
 	var handleErr error
 	if clientStream {
-		result, handleErr = s.handleAnthropicStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleAnthropicStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime, messagesStreamOptions{
+			localStop:    localStop,
+			meteredUsage: directGPTBridge && isOpenAICodexGPTModel(upstreamModel),
+		})
 	} else {
 		// Client wants JSON: buffer the streaming response and assemble a JSON reply.
-		result, handleErr = s.handleAnthropicBufferedStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		result, handleErr = s.handleAnthropicBufferedStreamingResponseWithLocalStop(resp, c, account, originalModel, billingModel, upstreamModel, startTime, localStop, nativeCodexBudget)
 	}
 
 	// cyber_policy：标记已设、error 已按 Anthropic 格式发给客户端。丢弃 result、返回哨兵，
@@ -594,6 +667,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if promptCacheKey != "" && anthropicDigestChain != "" {
 			s.bindOpenAICompatAnthropicDigestPromptCacheKey(account, apiKeyID, anthropicDigestChain, promptCacheKey, anthropicMatchedDigestChain)
 		}
+	}
+	if result != nil && (handleErr == nil || (directGPTBridge && (clientStream || nativeCodexBudget) && openAIUsageHasTokens(&result.Usage))) {
 		// 计费 tier 优先采用上游回显值；上游未回显时回退到最终出站 body（经过
 		// fast policy filter/force 之后）里的 tier。
 		if tier := resolvedOpenAIUpstreamServiceTier(c, extractOpenAIServiceTierFromBody(responsesBody)); tier != nil {
@@ -617,6 +692,11 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	stampOpenAIResponsesUpstreamEndpoint(c, result)
 	return result, handleErr
+}
+
+func supportsNativeCodexMessagesBudget(account *Account, model string) bool {
+	return account != nil && model == "gpt-6.2-sol" && account.IsOpenAIOAuth() &&
+		!account.IsShadow() && !account.IsOpenAIPersonalAccessToken() && !account.IsOpenAIAgentIdentity()
 }
 
 func ensureCodexOAuthInstructionsField(reqBody map[string]any) {
@@ -658,9 +738,24 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	upstreamModel string,
 	startTime time.Time,
 ) (*OpenAIForwardResult, error) {
-	requestID := resp.Header.Get("x-request-id")
+	return s.handleAnthropicBufferedStreamingResponseWithLocalStop(resp, c, account, originalModel, billingModel, upstreamModel, startTime, nil)
+}
 
-	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID)
+func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseWithLocalStop(
+	resp *http.Response,
+	c *gin.Context,
+	account *Account,
+	originalModel string,
+	billingModel string,
+	upstreamModel string,
+	startTime time.Time,
+	localStop *apicompat.AnthropicLocalStop,
+	nativeBudget ...bool,
+) (*OpenAIForwardResult, error) {
+	requestID := resp.Header.Get("x-request-id")
+	useNativeMeter := len(nativeBudget) > 0 && nativeBudget[0]
+
+	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, useNativeMeter)
 	if err != nil {
 		var readErr *openAICompatBufferedReadError
 		if errors.As(err, &readErr) && readErr != nil {
@@ -680,6 +775,25 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	prior.apply(observer)
 	observer.Observe(finalResponse.Model, true)
 	observer.ObserveServiceTier(finalResponse.ServiceTier, true)
+
+	if useNativeMeter {
+		status := strings.TrimSpace(finalResponse.Status)
+		if status == "cancelled" || status == "canceled" || terminalEventType == "response.cancelled" || terminalEventType == "response.canceled" {
+			const message = "upstream cancelled the response"
+			MarkResponseCommitted(c)
+			writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
+			if !openAIUsageHasTokens(&usage) {
+				return nil, errors.New(message)
+			}
+			return &OpenAIForwardResult{
+				RequestID: requestID, UpstreamHeaders: resp.Header, ResponseID: finalResponse.ID,
+				Usage: usage, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel,
+				UpstreamResponseModel:         observedUpstreamResponseModel(c),
+				UpstreamResponseModelConflict: observedUpstreamResponseModelConflict(c),
+				UpstreamResponseServiceTier:   observedUpstreamResponseServiceTier(c), Duration: time.Since(startTime),
+			}, errors.New(message)
+		}
+	}
 
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload := terminalRawPayload
@@ -744,7 +858,12 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
 
-	anthropicResp := apicompat.ResponsesToAnthropic(finalResponse, compositeClientModel(c.Request.Context(), originalModel))
+	signatureSource := ""
+	if account != nil && account.Platform == PlatformOpenAI {
+		signatureSource = string(PlatformOpenAI)
+	}
+	anthropicResp := apicompat.ResponsesToAnthropicWithSignatureSource(finalResponse, compositeClientModel(c.Request.Context(), originalModel), signatureSource)
+	localStop.ApplyBuffered(anthropicResp)
 
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
@@ -912,6 +1031,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 	account *Account,
 	logPrefix string,
 	requestID string,
+	nativeBudget ...bool,
 ) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, string, []byte, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
@@ -921,8 +1041,54 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, errors.New("upstream response body is nil")
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
-	recordPrior := func(event *apicompat.ResponsesStreamEvent) {
+	useNativeMeter := len(nativeBudget) > 0 && nativeBudget[0]
+	consume := func(event *apicompat.ResponsesStreamEvent, payload string) *apicompat.ResponsesResponse {
+		if useNativeMeter {
+			mergeGPTMessagesMeter(payload, &usage)
+		} else {
+			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+		}
+		acc.ProcessEvent(event)
 		prior.record(event)
+		if !isOpenAICompatResponsesTerminalEvent(event.Type) {
+			return nil
+		}
+		response := openAICompatTerminalResponse(event, []byte(payload))
+		if response == nil {
+			if useNativeMeter && (event.Type == "response.cancelled" || event.Type == "response.canceled") {
+				return &apicompat.ResponsesResponse{Status: "cancelled"}
+			}
+			return nil
+		}
+		if useNativeMeter {
+			meter := apicompat.ResponsesUsage{}
+			if reported := response.Usage; reported != nil {
+				meter = *reported
+			} else if event.Usage != nil {
+				meter = *event.Usage
+			}
+			meter.InputTokens, meter.OutputTokens = usage.InputTokens, usage.OutputTokens
+			meter.CacheCreationInputTokens = usage.CacheCreationInputTokens
+			details := apicompat.ResponsesInputTokensDetails{}
+			if meter.InputTokensDetails != nil {
+				details = *meter.InputTokensDetails
+			}
+			details.CachedTokens = usage.CacheReadInputTokens
+			meter.InputTokensDetails = &details
+			response.Usage = &meter
+		} else {
+			if event.Usage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
+				if response.Usage == nil {
+					response.Usage = event.Usage
+				}
+			}
+			if response.Usage != nil {
+				usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
+			}
+		}
+		outputSlots.fillTerminalOutput(event.Type, response)
+		return response
 	}
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
@@ -1007,20 +1173,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
-						s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
-						acc.ProcessEvent(&event)
-						recordPrior(&event)
-						if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-							if event.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
-								if response.Usage == nil {
-									response.Usage = event.Usage
-								}
-							}
-							if response.Usage != nil {
-								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
-							}
-							outputSlots.fillTerminalOutput(event.Type, response)
+						if response := consume(&event, payload); response != nil {
 							return response, usage, acc, prior, event.Type, []byte(payload), nil
 						}
 					}
@@ -1057,22 +1210,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				)
 				continue
 			}
-			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
-
-			acc.ProcessEvent(&event)
-			recordPrior(&event)
-
-			if response := openAICompatTerminalResponse(&event, []byte(payload)); isOpenAICompatResponsesTerminalEvent(event.Type) && response != nil {
-				if event.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
-					if response.Usage == nil {
-						response.Usage = event.Usage
-					}
-				}
-				if response.Usage != nil {
-					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
-				}
-				outputSlots.fillTerminalOutput(event.Type, response)
+			if response := consume(&event, payload); response != nil {
 				return response, usage, acc, prior, event.Type, []byte(payload), nil
 			}
 
@@ -1092,6 +1230,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 // When StreamKeepaliveInterval is configured, it uses a goroutine + channel
 // pattern to send Anthropic ping events during periods of upstream silence,
 // preventing proxy/client timeout disconnections.
+type messagesStreamOptions struct {
+	localStop    *apicompat.AnthropicLocalStop
+	meteredUsage bool
+}
+
 func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	resp *http.Response,
 	c *gin.Context,
@@ -1100,11 +1243,22 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	billingModel string,
 	upstreamModel string,
 	startTime time.Time,
+	options ...messagesStreamOptions,
 ) (*OpenAIForwardResult, error) {
+	var opts messagesStreamOptions
+	if len(options) != 0 {
+		opts = options[0]
+	}
+	localStop := opts.localStop
+	var meteredInput bool
 	requestID := resp.Header.Get("x-request-id")
 	writeStreamHeaders := s.newStreamHeaderWriter(c, resp.Header)
 
-	state := apicompat.NewResponsesEventToAnthropicState()
+	signatureSource := ""
+	if account != nil && account.Platform == PlatformOpenAI {
+		signatureSource = string(PlatformOpenAI)
+	}
+	state := apicompat.NewResponsesEventToAnthropicStateWithSignatureSource(signatureSource)
 	state.Model = compositeClientModel(c.Request.Context(), originalModel)
 	state.XAIServerSideSearch = account != nil && account.IsGrok()
 	var usage OpenAIUsage
@@ -1214,23 +1368,41 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return false
 		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
-		s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+		if opts.meteredUsage {
+			meteredInput = mergeGPTMessagesMeter(payload, &usage) || meteredInput
+		} else {
+			s.parseSSEUsageBytesWithType([]byte(payload), event.Type, &usage)
+		}
 
 		eventType := strings.TrimSpace(event.Type)
 		isBareErrorEvent := eventType == "error"
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(eventType) || isBareErrorEvent
 		if isTerminalEvent {
 			terminalEventType = eventType
-			if event.Usage != nil {
+			if !opts.meteredUsage && event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 			}
 			if event.Response != nil {
 				if id := strings.TrimSpace(event.Response.ID); id != "" {
 					responseID = id
 				}
-				if event.Response.Usage != nil {
+				if !opts.meteredUsage && event.Response.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 				}
+			}
+			if opts.meteredUsage && (eventType == "response.cancelled" || eventType == "response.canceled") {
+				const msg = "upstream cancelled the response"
+				if !clientDisconnected {
+					if !clientOutputStarted && held.Len() == 0 {
+						writeAnthropicError(c, http.StatusBadGateway, "api_error", msg)
+						clientOutputStarted = true
+					} else if emit(buildAnthropicStreamErrorSSE("api_error", msg), true) == nil {
+						c.Set(gatewayStreamTerminalErrorSentKey, true)
+						c.Writer.Flush()
+					}
+				}
+				streamNonFailoverErr = errors.New(msg)
+				return true
 			}
 			if eventType == "response.incomplete" {
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
@@ -1269,7 +1441,12 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if isBareErrorEvent {
 					shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
 				}
-				if !clientOutputStarted && shouldFailover {
+				clientCancelled := clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil)
+				if clientCancelled {
+					clientDisconnected = true
+				}
+				hasMeteredUsage := usage.InputTokens > 0 || usage.OutputTokens > 0 || usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0
+				if !clientOutputStarted && !clientCancelled && !hasMeteredUsage && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
 					return true
 				}
@@ -1309,10 +1486,16 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		}
 
 		// Convert to Anthropic events
-		events := apicompat.ResponsesEventToAnthropicEvents(&event, state)
+		events := localStop.ApplyEvents(apicompat.ResponsesEventToAnthropicEvents(&event, state))
 		if !clientDisconnected {
 			for _, evt := range events {
-				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
+				var sse string
+				var err error
+				if opts.meteredUsage && evt.Type == "message_delta" {
+					sse, err = meteredGPTMessagesDelta(evt, usage, meteredInput)
+				} else {
+					sse, err = apicompat.ResponsesAnthropicEventToSSE(evt)
+				}
 				if err != nil {
 					logger.L().Warn("openai messages stream: failed to marshal event",
 						zap.Error(err),
@@ -1345,7 +1528,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if streamNonFailoverErr != nil {
 			return resultWithUsage(), streamNonFailoverErr
 		}
-		if finalEvents := apicompat.FinalizeResponsesAnthropicStream(state); len(finalEvents) > 0 && !clientDisconnected {
+		if finalEvents := localStop.ApplyEvents(apicompat.FinalizeResponsesAnthropicStream(state)); len(finalEvents) > 0 && !clientDisconnected {
 			for _, evt := range finalEvents {
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
 				if err != nil {
