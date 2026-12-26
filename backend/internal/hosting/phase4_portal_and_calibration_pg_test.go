@@ -262,7 +262,7 @@ func TestPhase4PG_AdminOverviewAndUserDetailReconciliation(t *testing.T) {
 	adminSvc := service.ProvideAdminService(
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
-		nil, nil, nil, rt, db,
+		nil, nil, nil, nil, nil, rt, db,
 	)
 
 	overview, err := adminSvc.ListHostingOverview(ctx, 1, 20, "admin-view")

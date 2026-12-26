@@ -66,7 +66,7 @@ func (r *hostingAdminGroupRepoStub) Update(_ context.Context, g *service.Group) 
 func setupHostingGroupRouter(repo service.AdminGroupRepository) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	svc := service.NewAdminService(
-		nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 	)
 	r := gin.New()
 	h := NewGroupHandler(svc, nil, nil)

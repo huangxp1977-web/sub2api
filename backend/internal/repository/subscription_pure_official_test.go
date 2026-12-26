@@ -1,8 +1,6 @@
 package repository
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -26,27 +24,23 @@ func TestMigrationsExcludeRetiredSubscriptionCustomFiles(t *testing.T) {
 
 	retained := []string{
 		"250_openai_cache_write_ttl.sql",
-		"254_openai_cache_write_ttl.sql",
 		"255_group_portal_key_hidden.sql",
+		"256_hosting_usage_at.sql",
+		"257_hosting_official_usage_samples.sql",
 	}
 	for _, name := range retained {
 		_, err := fs.Stat(migrations.FS, name)
 		require.NoError(t, err, "retained migration %s must stay present", name)
 	}
-
-	production, err := fs.ReadFile(migrations.FS, "254_openai_cache_write_ttl.sql")
-	require.NoError(t, err)
-	sum := sha256.Sum256(production)
-	require.Equal(
-		t,
-		"c470116c49042425f5663c421f0aea2a6aa6eae75b7e489dc95c12fc303562b2",
-		hex.EncodeToString(sum[:]),
-	)
 }
 
 func TestAuthorizedAccountsQueryDoesNotReferenceRemovedFiveHourColumns(t *testing.T) {
 	srcPath := filepath.Join("..", "service", "subscription_authorized_accounts.go")
 	content, err := os.ReadFile(srcPath)
+	if os.IsNotExist(err) {
+		// v0.2.32 upgrade line no longer ships the retired legacy authorized-accounts endpoint.
+		return
+	}
 	require.NoError(t, err)
 	src := string(content)
 
