@@ -156,6 +156,7 @@ type AdminService interface {
 	ConvertGroupToHosting(ctx context.Context, groupID int64, input ConvertGroupToHostingInput) (*ConvertGroupToHostingResult, error)
 	ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*HostingOverviewPage, error)
 	GetHostingUserDetail(ctx context.Context, userID int64) (*HostingUserDetail, error)
+	PreviewHostingCalibration(ctx context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error)
 }
 
 type AdminGroupOperation string

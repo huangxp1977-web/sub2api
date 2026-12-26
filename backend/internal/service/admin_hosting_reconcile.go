@@ -315,3 +315,19 @@ func (s *adminServiceImpl) GetHostingUserDetail(ctx context.Context, userID int6
 	}
 	return detail, nil
 }
+
+// PreviewHostingCalibration returns read-only dynamic 5h/7d quota recommendations
+// without mutating any policy or window rows.
+func (s *adminServiceImpl) PreviewHostingCalibration(ctx context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error) {
+	if s.hostingRuntime == nil {
+		return nil, infraerrors.ServiceUnavailable("HOSTING_RUNTIME_UNAVAILABLE", "hosting runtime is not configured")
+	}
+	recs, err := s.hostingRuntime.EstimateDynamicPolicy(ctx, input)
+	if err != nil {
+		return nil, fmt.Errorf("preview hosting calibration: %w", err)
+	}
+	if recs == nil {
+		recs = []hosting.CalibrationRecommendation{}
+	}
+	return recs, nil
+}

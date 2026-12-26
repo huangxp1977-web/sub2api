@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/tidwall/gjson"
 )
@@ -42,6 +43,32 @@ type RateLimitService struct {
 	// OpenAI Team 联动熔断的进程内去重：teamID → 去重窗口截止时间
 	openaiTeamLinkedMu     sync.Mutex
 	openaiTeamLinkedRecent map[string]time.Time
+
+	// 原生 Anthropic 账号官方利用率样本采集（阶段 4 动态额度标定，可选 best-effort）
+	officialSampleRecorder OfficialUsageSampleRecorder
+	officialSampleMu       sync.Mutex
+	officialSampleLast     map[officialSampleDedupeKey]float64
+}
+
+// OfficialUsageSampleRecorder persists passive Claude utilization observations
+// for hosting dynamic quota calibration. *hosting.Runtime implements this interface.
+type OfficialUsageSampleRecorder interface {
+	RecordOfficialUsageSample(ctx context.Context, sample hosting.OfficialUsageSample) error
+}
+
+type officialSampleDedupeKey struct {
+	accountID int64
+	kind      hosting.WindowKind
+	resetUnix int64
+}
+
+// SetOfficialUsageSampleRecorder attaches the optional sample recorder for
+// native Claude utilization observations.
+func (s *RateLimitService) SetOfficialUsageSampleRecorder(rec OfficialUsageSampleRecorder) {
+	if s == nil {
+		return
+	}
+	s.officialSampleRecorder = rec
 }
 
 type AccountRuntimeBlocker interface {
@@ -2275,6 +2302,68 @@ func (s *RateLimitService) samplePassiveUsageFromHeaders(ctx context.Context, ac
 		extraUpdates["passive_usage_sampled_at"] = time.Now().UTC().Format(time.RFC3339)
 		if err := s.accountRepo.UpdateExtra(ctx, account.ID, extraUpdates); err != nil {
 			slog.Warn("passive_usage_update_failed", "account_id", account.ID, "error", err)
+		}
+		s.recordHostingOfficialUsageSamples(ctx, account, extraUpdates)
+	}
+}
+
+func (s *RateLimitService) recordHostingOfficialUsageSamples(ctx context.Context, account *Account, extraUpdates map[string]any) {
+	if s == nil || s.officialSampleRecorder == nil || account == nil || account.ID <= 0 {
+		return
+	}
+	if account.Platform != PlatformAnthropic || (account.Type != AccountTypeOAuth && account.Type != AccountTypeSetupToken) {
+		return
+	}
+	now := time.Now().UTC()
+	planCode := strings.ToLower(strings.TrimSpace(account.GetCredential("plan_type")))
+	if planCode == "" {
+		planCode = "default"
+	}
+
+	type windowSpec struct {
+		kind     hosting.WindowKind
+		utilKey  string
+		resetKey string
+	}
+	specs := []windowSpec{
+		{kind: hosting.Window5h, utilKey: "passive_usage_5h_utilization", resetKey: "passive_usage_5h_reset"},
+		{kind: hosting.Window7d, utilKey: "passive_usage_7d_snapshot_utilization", resetKey: "passive_usage_7d_snapshot_reset"},
+	}
+
+	for _, spec := range specs {
+		util, okU := extraUpdates[spec.utilKey].(float64)
+		resetUnix, okR := extraUpdates[spec.resetKey].(int64)
+		if !okU || !okR || resetUnix <= now.Unix() || util < 0 || util > 2 {
+			continue
+		}
+		key := officialSampleDedupeKey{accountID: account.ID, kind: spec.kind, resetUnix: resetUnix}
+		s.officialSampleMu.Lock()
+		if s.officialSampleLast == nil {
+			s.officialSampleLast = make(map[officialSampleDedupeKey]float64)
+		}
+		prev, seen := s.officialSampleLast[key]
+		if seen && util-prev < 0.01 && prev-util < 0.01 {
+			s.officialSampleMu.Unlock()
+			continue
+		}
+		// Bound dedupe cache size to avoid unbounded memory growth across rotations.
+		if len(s.officialSampleLast) >= 4096 {
+			clear(s.officialSampleLast)
+		}
+		s.officialSampleLast[key] = util
+		s.officialSampleMu.Unlock()
+
+		sample := hosting.OfficialUsageSample{
+			AccountID:     account.ID,
+			PlanCode:      planCode,
+			WindowKind:    spec.kind,
+			WindowResetAt: time.Unix(resetUnix, 0).UTC(),
+			Utilization:   util,
+			SampledAt:     now,
+			Source:        "passive_header",
+		}
+		if err := s.officialSampleRecorder.RecordOfficialUsageSample(ctx, sample); err != nil {
+			slog.Warn("hosting_official_usage_sample_failed", "account_id", account.ID, "window_kind", spec.kind, "error", err)
 		}
 	}
 }

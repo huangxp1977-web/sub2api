@@ -45,6 +45,9 @@ type hostingHandlerAdminStub struct {
 	lastDetailUserID   int64
 	detailResp         *service.HostingUserDetail
 	detailErr          error
+	lastCalibInput     *hosting.CalibrationInput
+	calibResp          []hosting.CalibrationRecommendation
+	calibErr           error
 }
 
 func (s *hostingHandlerAdminStub) IssueHostingCard(_ context.Context, input service.IssueHostingCardInput) (*hosting.Card, error) {
@@ -93,6 +96,12 @@ func (s *hostingHandlerAdminStub) GetHostingUserDetail(_ context.Context, userID
 	return s.detailResp, s.detailErr
 }
 
+func (s *hostingHandlerAdminStub) PreviewHostingCalibration(_ context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error) {
+	cp := input
+	s.lastCalibInput = &cp
+	return s.calibResp, s.calibErr
+}
+
 func setupHostingHandlerRouter(svc service.AdminService) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
@@ -110,6 +119,7 @@ func setupHostingHandlerRouter(svc service.AdminService) *gin.Engine {
 	admin.POST("/hosting/attributions/:usage_log_id/resolve", h.ResolvePendingAttribution)
 	admin.GET("/hosting/overview", h.Overview)
 	admin.GET("/hosting/users/:user_id/detail", h.GetUserDetail)
+	admin.GET("/hosting/calibration/preview", h.PreviewCalibration)
 	admin.POST("/groups/:id/convert-to-hosting", h.ConvertGroupToHosting)
 	return r
 }
@@ -396,4 +406,29 @@ func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		require.Equal(t, int64(19), stub.lastDetailUserID)
 	})
+}
+
+func TestHostingHandler_PreviewCalibration(t *testing.T) {
+	recUSD := 32.0
+	stub := &hostingHandlerAdminStub{
+		stubAdminService: newStubAdminService(),
+		calibResp: []hosting.CalibrationRecommendation{{
+			PlanCode:          "pro",
+			WindowKind:        hosting.Window5h,
+			SampleCount:       4,
+			SufficientSamples: true,
+			RecommendedUSD:    &recUSD,
+		}},
+	}
+	r := setupHostingHandlerRouter(stub)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/calibration/preview?lookback_days=21&min_samples=4", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.NotNil(t, stub.lastCalibInput)
+	require.Equal(t, 21, stub.lastCalibInput.LookbackDays)
+	require.Equal(t, 4, stub.lastCalibInput.MinSamples)
+	require.Nil(t, stub.lastPolicyInput, "preview must never publish policies")
 }

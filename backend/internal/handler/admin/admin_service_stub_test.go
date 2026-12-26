@@ -906,5 +906,9 @@ func (s *stubAdminService) GetHostingUserDetail(ctx context.Context, userID int6
 	return &service.HostingUserDetail{UserID: userID}, nil
 }
 
+func (s *stubAdminService) PreviewHostingCalibration(ctx context.Context, input hosting.CalibrationInput) ([]hosting.CalibrationRecommendation, error) {
+	return []hosting.CalibrationRecommendation{}, nil
+}
+
 // Ensure stub implements interface.
 var _ service.AdminService = (*stubAdminService)(nil)

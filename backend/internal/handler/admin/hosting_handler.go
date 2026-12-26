@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/handler/dto"
+	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/response"
 	"github.com/Wei-Shaw/sub2api/internal/server/middleware"
 	"github.com/Wei-Shaw/sub2api/internal/service"
@@ -235,4 +236,30 @@ func (h *HostingHandler) GetUserDetail(c *gin.Context) {
 		return
 	}
 	response.Success(c, res)
+}
+
+// PreviewCalibration handles GET /api/v1/admin/hosting/calibration/preview?lookback_days=14&min_samples=3.
+func (h *HostingHandler) PreviewCalibration(c *gin.Context) {
+	input := hosting.CalibrationInput{Now: time.Now().UTC()}
+	if raw := strings.TrimSpace(c.Query("lookback_days")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			input.LookbackDays = v
+		}
+	}
+	if raw := strings.TrimSpace(c.Query("min_samples")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v > 0 {
+			input.MinSamples = v
+		}
+	}
+	if raw := strings.TrimSpace(c.Query("min_delta")); raw != "" {
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && v > 0 && v < 1 {
+			input.MinUtilizationDelta = v
+		}
+	}
+	recs, err := h.adminService.PreviewHostingCalibration(c.Request.Context(), input)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"recommendations": recs})
 }
