@@ -182,7 +182,7 @@ jobs:
             dist/SHA256SUMS
             dist/version.txt
             dist/build-info.txt
-          retention-days: 7
+          retention-days: 3
       - name: Publish GitHub Pre-release
         if: ${{ startsWith(github.ref, 'refs/tags/custom-v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true) }}
         env:
@@ -336,33 +336,13 @@ jobs:
 
           smoke_get "/api/v1/auth/me" | grep -q '"v028-test@example.invalid"'
           CARDS_JSON=$(smoke_get "/api/v1/user/hosting/cards")
-          printf '%s' "${CARDS_JSON}" | python3 -c '
-          import json, sys
-          d = json.load(sys.stdin)["data"]
-          assert isinstance(d.get("cards"), list), "user cards must be list"
-          assert all(not c.get("expired") for c in d["cards"]), "expired card leaked in user cards"
-          print(f"user/hosting/cards OK ({len(d[\"cards\"])} active cards)")
-          '
+          printf '%s' "${CARDS_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; cards=d.get("cards"); assert isinstance(cards,list),"user cards must be list"; assert all(not c.get("expired") for c in cards),"expired card leaked in user cards"; print(f"user/hosting/cards OK ({len(cards)} active cards)")'
 
           OV_JSON=$(smoke_get "/api/v1/admin/hosting/overview")
-          printf '%s' "${OV_JSON}" | python3 -c '
-          import json, sys
-          d = json.load(sys.stdin)["data"]
-          items = d.get("items")
-          assert isinstance(items, list), "overview items must be list"
-          for it in items:
-              assert isinstance(it.get("cards"), list), f"missing cards array for user {it.get(\"user_id\")}"
-              assert all(not c.get("expired") for c in it["cards"]), f"expired card leaked in overview for user {it.get(\"user_id\")}"
-          print(f"admin/hosting/overview OK ({len(items)} active tenants)")
-          '
+          printf '%s' "${OV_JSON}" | python3 -c 'import json,sys; items=json.load(sys.stdin)["data"].get("items"); assert isinstance(items,list),"overview items must be list"; assert all(isinstance(it.get("cards"),list) and all(not c.get("expired") for c in it["cards"]) for it in items),"invalid or expired cards in overview"; print(f"admin/hosting/overview OK ({len(items)} active tenants)")'
 
           POLICIES_JSON=$(smoke_get "/api/v1/admin/hosting/policies")
-          printf '%s' "${POLICIES_JSON}" | python3 -c '
-          import json, sys
-          d = json.load(sys.stdin)
-          assert d.get("code") == 0 and isinstance(d.get("data"), list), f"unexpected policies payload: {d}"
-          print(f"admin/hosting/policies OK ({len(d[\"data\"])} policies)")
-          '
+          printf '%s' "${POLICIES_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); rows=d.get("data"); assert d.get("code")==0 and isinstance(rows,list),f"unexpected policies payload: {d}"; print(f"admin/hosting/policies OK ({len(rows)} policies)")'
           smoke_get "/api/v1/admin/hosting/calibration/preview" | grep -q '"recommendations"'
           smoke_get "/api/v1/groups/available" >/dev/null
 
