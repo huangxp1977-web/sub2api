@@ -422,3 +422,154 @@ func TestReadUserPortalCards_UsesReadOnlySnapshotAndChecksGroupExclusivity(t *te
 		t.Fatalf("sqlmock: %v", err)
 	}
 }
+
+func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
+	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
+	eff := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	expPast := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	expExactNow := now
+	expFuture := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	policyRaw, err := json.Marshal([]PolicyVersion{{
+		PolicyID: 1, PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 200,
+		EffectiveAt: eff.Add(-time.Hour), PublishedAt: eff.Add(-time.Hour),
+		PublishedBy: "admin", EvidenceRef: "policy:p4:v1",
+	}})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	emptyWin := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{
+			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
+		})
+	}
+
+	t.Run("two_expired_and_one_active_returns_only_active_card", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(50)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+			}).
+				AddRow(int64(501), int64(50), 1, "pro", eff, expPast, "ev:c501", false).
+				AddRow(int64(502), int64(50), 2, "pro", eff, expExactNow, "ev:c502", false).
+				AddRow(int64(503), int64(50), 3, "pro", eff, expFuture, "ev:c503", true))
+
+		// activeCount == 1 so exclusive Claude email is queried and populated.
+		mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(50)).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("active@example.com"))
+
+		// Only the active card (card_id=503) should have cumulative & window queries executed.
+		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
+			WithArgs(int64(503), int64(50), eff, expFuture).
+			WillReturnRows(sqlmock.NewRows([]string{"reqs", "used", "complete"}).AddRow(int64(0), 0.0, true))
+		for _, kind := range []WindowKind{Window5h, Window7d} {
+			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+				WithArgs(int64(503), string(kind), now).
+				WillReturnRows(emptyWin())
+			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3`).
+				WithArgs(int64(503), string(kind), now).
+				WillReturnRows(emptyWin())
+			mock.ExpectQuery(`(?s)SELECT \$1::bigint IS NOT NULL AND EXISTS \(.*NOT w\.assigned`).
+				WithArgs(int64(503), int64(50), eff, expFuture).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectQuery(`(?s)SELECT EXISTS \(.*cw\.window_kind=\$5`).
+				WithArgs(int64(503), int64(50), eff, expFuture, string(kind)).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+				WithArgs(settingsKey).
+				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+		}
+		mock.ExpectCommit()
+
+		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 50, now)
+		if err != nil {
+			t.Fatalf("ReadUserPortalCards error: %v", err)
+		}
+		if len(cards) != 1 {
+			t.Fatalf("len(cards) = %d, want 1", len(cards))
+		}
+		c := cards[0]
+		if c.Ordinal != 3 || c.Expired || !c.Active {
+			t.Fatalf("unexpected card: %+v", c)
+		}
+		if c.MaskedClaudeID == nil || *c.MaskedClaudeID != "ac***@example.com" {
+			t.Fatalf("expected MaskedClaudeID to be populated when activeCount==1, got %v", c.MaskedClaudeID)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock: %v", err)
+		}
+	})
+
+	t.Run("only_expired_cards_returns_non_nil_empty_slice", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(51)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+			}).
+				AddRow(int64(511), int64(51), 1, "pro", eff, expPast, "ev:c511", false).
+				AddRow(int64(512), int64(51), 2, "pro", eff, expExactNow, "ev:c512", true))
+		mock.ExpectCommit()
+
+		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 51, now)
+		if err != nil {
+			t.Fatalf("ReadUserPortalCards error: %v", err)
+		}
+		if cards == nil {
+			t.Fatalf("cards = nil, want non-nil empty slice")
+		}
+		if len(cards) != 0 {
+			t.Fatalf("len(cards) = %d, want 0", len(cards))
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock: %v", err)
+		}
+	})
+
+	t.Run("nil_expires_at_card_is_not_excluded_as_expired", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(52)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+			}).
+				AddRow(int64(521), int64(52), 1, "pro", eff, expPast, "ev:c521", false).
+				AddRow(int64(522), int64(52), 2, "pro", eff, nil, "ev:c522", true))
+		mock.ExpectCommit()
+
+		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 52, now)
+		if err != nil {
+			t.Fatalf("ReadUserPortalCards error: %v", err)
+		}
+		if len(cards) != 1 {
+			t.Fatalf("len(cards) = %d, want 1", len(cards))
+		}
+		c := cards[0]
+		if c.Ordinal != 2 || c.Expired || c.Active || !c.HasPending {
+			t.Fatalf("expected nil-expires_at card with Expired=false, Active=false, HasPending=true; got %+v", c)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock: %v", err)
+		}
+	})
+}

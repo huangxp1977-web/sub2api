@@ -127,10 +127,13 @@ func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now tim
 		singleMaskedClaude = MaskClaudeIdentifier(email)
 	}
 
-	out := make([]PortalCard, 0, len(cards))
+	out := make([]PortalCard, 0, activeCount)
 	for _, c := range cards {
 		expired, termPending := cardTerm(c, now)
-		active := !expired && termPending == ""
+		if expired {
+			continue
+		}
+		active := termPending == ""
 
 		pc := PortalCard{
 			ID:          T3OpaqueCardID(c.CardID),
