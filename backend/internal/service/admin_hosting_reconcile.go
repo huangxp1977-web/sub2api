@@ -26,9 +26,10 @@ type HostingOverviewItem struct {
 	CurrentCardID                 *int64     `json:"current_card_id"`
 	CurrentCardOrdinal            *int       `json:"current_card_ordinal"`
 	CurrentCardExpiresAt          *time.Time `json:"current_card_expires_at"`
-	PendingCount                  int        `json:"pending_count"`
-	PrimaryClaudeSchedulableCount int        `json:"primary_claude_schedulable_count"`
-	BackupSupplySchedulableCount  int        `json:"backup_supply_schedulable_count"`
+	PendingCount                  int                  `json:"pending_count"`
+	PrimaryClaudeSchedulableCount int                  `json:"primary_claude_schedulable_count"`
+	BackupSupplySchedulableCount  int                  `json:"backup_supply_schedulable_count"`
+	Cards                         []hosting.PortalCard `json:"cards"`
 }
 
 // HostingOverviewPage is the paginated response for GET /api/v1/admin/hosting/overview.
@@ -77,17 +78,31 @@ WITH hosting_tenants AS (
 	FROM public.users u
 	WHERE u.deleted_at IS NULL
 		AND (
-			EXISTS (SELECT 1 FROM hosting.card c WHERE c.user_id = u.id)
-			OR EXISTS (
-				SELECT 1
-				FROM public.user_allowed_groups uag
-				JOIN public.groups g ON g.id = uag.group_id
-				WHERE uag.user_id = u.id
-					AND g.subscription_type = 'hosting'
-					AND g.deleted_at IS NULL
+			(
+				$1 = ''
+				AND EXISTS (
+					SELECT 1 FROM hosting.card c
+					WHERE c.user_id = u.id
+						AND c.expires_at IS NOT NULL
+						AND c.expires_at > NOW()
+				)
+			)
+			OR (
+				$1 <> ''
+				AND (
+					EXISTS (SELECT 1 FROM hosting.card c WHERE c.user_id = u.id)
+					OR EXISTS (
+						SELECT 1
+						FROM public.user_allowed_groups uag
+						JOIN public.groups g ON g.id = uag.group_id
+						WHERE uag.user_id = u.id
+							AND g.subscription_type = 'hosting'
+							AND g.deleted_at IS NULL
+					)
+				)
+				AND (u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 			)
 		)
-		AND ($1 = '' OR u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 )`
 
 var hostingLikeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
@@ -158,11 +173,16 @@ LEFT JOIN LATERAL (
 	SELECT COUNT(*)::int AS card_count
 	FROM hosting.card c
 	WHERE c.user_id = ht.user_id
+		AND c.expires_at IS NOT NULL
+		AND c.expires_at > NOW()
 ) cs ON true
 LEFT JOIN LATERAL (
 	SELECT c.card_id, c.ordinal, c.expires_at
 	FROM hosting.card c
-	WHERE c.user_id = ht.user_id AND c.is_current = true
+	WHERE c.user_id = ht.user_id
+		AND c.is_current = true
+		AND c.expires_at IS NOT NULL
+		AND c.expires_at > NOW()
 	ORDER BY c.card_id ASC
 	LIMIT 1
 ) cc ON true
@@ -234,10 +254,27 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 			t := curExpires.Time.UTC()
 			it.CurrentCardExpiresAt = &t
 		}
+		it.Cards = []hosting.PortalCard{}
 		items = append(items, it)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate hosting overview rows: %w", err)
+	}
+
+	if s.hostingRuntime != nil {
+		now := time.Now().UTC()
+		for i := range items {
+			if items[i].CardCount <= 0 {
+				continue
+			}
+			cards, err := s.hostingRuntime.ReadUserPortalCards(ctx, items[i].UserID, now)
+			if err != nil {
+				return nil, fmt.Errorf("read hosting overview portal cards for user %d: %w", items[i].UserID, err)
+			}
+			if cards != nil {
+				items[i].Cards = cards
+			}
+		}
 	}
 
 	return &HostingOverviewPage{
@@ -318,8 +355,11 @@ func (s *adminServiceImpl) GetHostingUserDetail(ctx context.Context, userID int6
 	if err != nil {
 		return nil, fmt.Errorf("list hosting user cards: %w", err)
 	}
-	if cards != nil {
-		detail.Cards = cards
+	for _, cs := range cards {
+		if cs.Expired {
+			continue
+		}
+		detail.Cards = append(detail.Cards, cs)
 	}
 
 	pending, err := s.hostingRuntime.PendingSummary(ctx, userID)

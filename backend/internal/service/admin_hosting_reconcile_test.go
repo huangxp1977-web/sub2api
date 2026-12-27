@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -20,13 +21,22 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	svc.SetPrimaryDB(db)
 	svc.SetHostingRuntime(hosting.NewRuntime(db))
 
-	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	eff := now.Add(-24 * time.Hour)
+	exp := now.Add(29 * 24 * time.Hour)
 
-	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM .*hosting_tenants`).
+	policyRaw, err := json.Marshal([]hosting.PolicyVersion{{
+		PolicyID: 1, PlanCode: "default", Capacity5hUSD: 30, Capacity7dUSD: 200,
+		EffectiveAt: eff.Add(-time.Hour), PublishedAt: eff.Add(-time.Hour),
+		PublishedBy: "admin", EvidenceRef: "policy:v1",
+	}})
+	require.NoError(t, err)
+
+	mock.ExpectQuery(`(?s)\$1 = '' AND EXISTS \(.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
 		WithArgs("", "%%").
 		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
-	mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
+	mock.ExpectQuery(`(?s)WITH hosting_tenants AS.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*COUNT\(\*\)::int AS card_count.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*c\.is_current = true.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\)`).
 		WithArgs("", "%%", 20, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"user_id", "user_email", "group_id", "group_name", "group_status",
@@ -39,6 +49,44 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 			2, exp, 1,
 			1, 3,
 		))
+
+	// ReadUserPortalCards for user 19 (2 active cards -> activeCount == 2, so no exclusive email query).
+	emptyWin := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{
+			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
+		})
+	}
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+		}).
+			AddRow(int64(104), int64(19), 1, "pro", eff, exp, "ev:c104", false).
+			AddRow(int64(105), int64(19), 2, "pro", eff, exp, "ev:c105", true))
+	for _, cid := range []int64{104, 105} {
+		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
+			WithArgs(cid, int64(19), eff, exp).
+			WillReturnRows(sqlmock.NewRows([]string{"reqs", "used", "complete"}).AddRow(int64(3), 1.25, true))
+		for _, kind := range []hosting.WindowKind{hosting.Window5h, hosting.Window7d} {
+			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+				WithArgs(cid, string(kind), sqlmock.AnyArg()).
+				WillReturnRows(emptyWin())
+			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3`).
+				WithArgs(cid, string(kind), sqlmock.AnyArg()).
+				WillReturnRows(emptyWin())
+			mock.ExpectQuery(`(?s)SELECT \$1::bigint IS NOT NULL AND EXISTS \(.*NOT w\.assigned`).
+				WithArgs(cid, int64(19), eff, exp).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectQuery(`(?s)SELECT EXISTS \(.*cw\.window_kind=\$5`).
+				WithArgs(cid, int64(19), eff, exp, string(kind)).
+				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+			mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+				WithArgs("hosting_quota_policy_v1").
+				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+		}
+	}
+	mock.ExpectCommit()
 
 	page, err := svc.ListHostingOverview(context.Background(), 1, 20, "")
 	require.NoError(t, err)
@@ -60,6 +108,158 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	require.Equal(t, 1, it.PendingCount)
 	require.Equal(t, 1, it.PrimaryClaudeSchedulableCount)
 	require.Equal(t, 3, it.BackupSupplySchedulableCount)
+	require.NotNil(t, it.Cards)
+	require.Len(t, it.Cards, 2)
+	require.Equal(t, 1, it.Cards[0].Ordinal)
+	require.False(t, it.Cards[0].IsCurrent)
+	require.Equal(t, 2, it.Cards[1].Ordinal)
+	require.True(t, it.Cards[1].IsCurrent)
+	require.Equal(t, hosting.PortalWindowIdleReady, it.Cards[0].FiveHour.Status)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroActiveCards(t *testing.T) {
+	t.Run("search_returns_expired_only_tenant_with_empty_cards", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{}
+		svc.SetPrimaryDB(db)
+		svc.SetHostingRuntime(hosting.NewRuntime(db))
+
+		mock.ExpectQuery(`(?s)\$1 <> '' AND.*EXISTS \(SELECT 1 FROM hosting\.card c WHERE c\.user_id = u\.id\).*ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("expired@example.com", "%expired@example.com%").
+			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
+
+		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
+			WithArgs("expired@example.com", "%expired@example.com%", 20, int64(0)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"user_id", "user_email", "group_id", "group_name", "group_status",
+				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
+				"current_card_ordinal", "current_card_expires_at", "pending_count",
+				"primary_claude_schedulable_count", "backup_supply_schedulable_count",
+			}).AddRow(
+				int64(25), "expired@example.com", int64(55), "g-expired", "active",
+				true, true, 0, nil,
+				nil, nil, 0,
+				1, 0,
+			))
+
+		// CardCount == 0 so ReadUserPortalCards must NOT be called.
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "expired@example.com")
+		require.NoError(t, err)
+		require.Equal(t, int64(1), page.Total)
+		require.Len(t, page.Items, 1)
+
+		it := page.Items[0]
+		require.Equal(t, int64(25), it.UserID)
+		require.Equal(t, 0, it.CardCount)
+		require.Nil(t, it.CurrentCardID)
+		require.NotNil(t, it.Cards)
+		require.Empty(t, it.Cards)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("nil_hosting_runtime_does_not_panic_and_returns_empty_cards", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer db.Close()
+
+		svc := &adminServiceImpl{}
+		svc.SetPrimaryDB(db)
+		// hostingRuntime intentionally nil
+
+		exp := time.Now().UTC().Add(10 * 24 * time.Hour)
+		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("", "%%").
+			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
+
+		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
+			WithArgs("", "%%", 20, int64(0)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"user_id", "user_email", "group_id", "group_name", "group_status",
+				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
+				"current_card_ordinal", "current_card_expires_at", "pending_count",
+				"primary_claude_schedulable_count", "backup_supply_schedulable_count",
+			}).AddRow(
+				int64(19), "alice@example.com", int64(44), "g-alice", "active",
+				true, true, 1, int64(105),
+				1, exp, 0,
+				1, 0,
+			))
+
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "")
+		require.NoError(t, err)
+		require.Len(t, page.Items, 1)
+		require.NotNil(t, page.Items[0].Cards)
+		require.Empty(t, page.Items[0].Cards)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestAdminService_GetHostingUserDetail_ExcludesExpiredCards(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	svc := &adminServiceImpl{}
+	svc.SetPrimaryDB(db)
+	svc.SetHostingRuntime(hosting.NewRuntime(db))
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	effOld := now.Add(-60 * 24 * time.Hour)
+	expOld := now.Add(-1 * time.Hour)
+	effActive := now.Add(-24 * time.Hour)
+	expActive := now.Add(29 * 24 * time.Hour)
+
+	mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("alice@example.com"))
+
+	mock.ExpectQuery(`(?s)SELECT g\.id, g\.name, g\.status, g\.portal_key_hidden.*FROM public\.groups g`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "name", "status", "portal_key_hidden"}).
+			AddRow(int64(44), "g-alice", "active", true))
+
+	mock.ExpectQuery(`(?s)SELECT a\.id, a\.name, a\.platform, a\.type, a\.priority, a\.status, a\.schedulable.*FROM public\.account_groups ag`).
+		WithArgs(int64(44)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "name", "platform", "type", "priority", "status", "schedulable",
+		}))
+
+	// ListUserCards returns 1 expired card + 1 active card.
+	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+		}).
+			AddRow(int64(104), int64(19), 1, "pro", effOld, expOld, "ev:c104", false).
+			AddRow(int64(105), int64(19), 2, "pro", effActive, expActive, "ev:c105", true))
+	emptyWin := func() *sqlmock.Rows {
+		return sqlmock.NewRows([]string{
+			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
+		})
+	}
+	// ListUserCards queries current windows for each card row before returning CardState.
+	for _, cid := range []int64{104, 105} {
+		mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+			WithArgs(cid, string(hosting.Window5h), sqlmock.AnyArg()).
+			WillReturnRows(emptyWin())
+		mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+			WithArgs(cid, string(hosting.Window7d), sqlmock.AnyArg()).
+			WillReturnRows(emptyWin())
+	}
+
+	mock.ExpectQuery(`(?s)SELECT a\.usage_log_id, u\.created_at, a\.pending_reason, a\.evidence_ref.*FROM hosting\.usage_attribution`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{"usage_log_id", "created_at", "pending_reason", "evidence_ref"}))
+
+	detail, err := svc.GetHostingUserDetail(context.Background(), 19)
+	require.NoError(t, err)
+	require.Len(t, detail.Cards, 1)
+	require.Equal(t, int64(105), detail.Cards[0].Card.CardID)
+	require.False(t, detail.Cards[0].Expired)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
