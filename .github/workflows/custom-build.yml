@@ -356,7 +356,13 @@ jobs:
           print(f"admin/hosting/overview OK ({len(items)} active tenants)")
           '
 
-          smoke_get "/api/v1/admin/hosting/policies" | grep -q '"policies"'
+          POLICIES_JSON=$(smoke_get "/api/v1/admin/hosting/policies")
+          printf '%s' "${POLICIES_JSON}" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d.get("code") == 0 and isinstance(d.get("data"), list), f"unexpected policies payload: {d}"
+          print(f"admin/hosting/policies OK ({len(d[\"data\"])} policies)")
+          '
           smoke_get "/api/v1/admin/hosting/calibration/preview" | grep -q '"recommendations"'
           smoke_get "/api/v1/groups/available" >/dev/null
 
