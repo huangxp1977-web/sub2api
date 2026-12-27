@@ -3,6 +3,7 @@ name: Custom Build (linux/amd64)
 on:
   push:
     branches:
+      - 'custom'
       - 'upgrade/*'
     tags:
       - 'custom-v*'
@@ -23,6 +24,11 @@ on:
         required: false
         type: string
         default: ''
+      deploy_oldvps:
+        description: 'Deploy built binary to oldvps test stack and run live E2E smoke tests'
+        required: false
+        type: boolean
+        default: true
 
 concurrency:
   group: custom-build-${{ github.ref }}
@@ -121,6 +127,10 @@ jobs:
     needs: [build-frontend, test-backend]
     if: ${{ !failure() && !cancelled() }}
     runs-on: ubuntu-latest
+    outputs:
+      artifact_name: ${{ steps.build.outputs.artifact_name }}
+      version: ${{ steps.build.outputs.version }}
+      short_sha: ${{ steps.build.outputs.short_sha }}
     permissions:
       contents: write
     steps:
@@ -136,6 +146,7 @@ jobs:
           cache: true
           cache-dependency-path: backend/go.sum
       - name: Build embedded linux/amd64 ELF
+        id: build
         working-directory: backend
         run: |
           VERSION="$(tr -d '[:space:]' < cmd/server/VERSION)"
@@ -160,6 +171,9 @@ jobs:
           } > ../dist/build-info.txt
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "SHORT_SHA=${COMMIT}" >> "$GITHUB_ENV"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=sub2api-linux-amd64-${VERSION}-${COMMIT}" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v7
         with:
           name: sub2api-linux-amd64-${{ env.VERSION }}-${{ env.SHORT_SHA }}
@@ -201,3 +215,151 @@ jobs:
               --notes-file dist/build-info.txt \
               --prerelease
           fi
+
+  deploy-and-smoke-oldvps:
+    name: Deploy & Live Smoke Test (oldvps)
+    needs: [build-linux-amd64]
+    if: >-
+      !failure() && !cancelled() &&
+      (github.event_name != 'workflow_dispatch' || inputs.deploy_oldvps == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: oldvps-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Check oldvps SSH secrets
+        id: check_secrets
+        env:
+          OLDVPS_HOST: ${{ secrets.OLDVPS_HOST }}
+          OLDVPS_USER: ${{ secrets.OLDVPS_USER }}
+          OLDVPS_SSH_KEY: ${{ secrets.OLDVPS_SSH_KEY }}
+        run: |
+          if [[ -z "${OLDVPS_HOST}" || -z "${OLDVPS_USER}" || -z "${OLDVPS_SSH_KEY}" ]]; then
+            echo "::notice::Skipping oldvps deploy/smoke: OLDVPS_HOST, OLDVPS_USER, or OLDVPS_SSH_KEY secret is not configured."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download built backend artifact
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build-linux-amd64.outputs.artifact_name }}
+          path: artifact
+
+      - name: Upload to oldvps and run atomic deploy + live E2E smoke test
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          OLDVPS_HOST: ${{ secrets.OLDVPS_HOST }}
+          OLDVPS_PORT: ${{ secrets.OLDVPS_PORT }}
+          OLDVPS_USER: ${{ secrets.OLDVPS_USER }}
+          OLDVPS_SSH_KEY: ${{ secrets.OLDVPS_SSH_KEY }}
+          EXPECTED_COMMIT: ${{ needs.build-linux-amd64.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          PORT="${OLDVPS_PORT:-22}"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${OLDVPS_SSH_KEY}" > ~/.ssh/oldvps_deploy_key
+          chmod 600 ~/.ssh/oldvps_deploy_key
+          ssh-keyscan -p "${PORT}" -H "${OLDVPS_HOST}" >> ~/.ssh/known_hosts 2>/dev/null
+
+          SSH_OPTS=(-i ~/.ssh/oldvps_deploy_key -p "${PORT}" -o BatchMode=yes -o ConnectTimeout=15)
+          SCP_OPTS=(-i ~/.ssh/oldvps_deploy_key -P "${PORT}" -o BatchMode=yes -o ConnectTimeout=15)
+          REMOTE="${OLDVPS_USER}@${OLDVPS_HOST}"
+
+          ssh "${SSH_OPTS[@]}" "${REMOTE}" 'mkdir -p /opt/sub2api-v028-test/releases/ci-staging'
+          scp "${SCP_OPTS[@]}" artifact/sub2api-linux-amd64.tar.gz artifact/SHA256SUMS "${REMOTE}:/opt/sub2api-v028-test/releases/ci-staging/"
+
+          ssh "${SSH_OPTS[@]}" "${REMOTE}" "EXPECTED_COMMIT='${EXPECTED_COMMIT}' bash -s" <<'REMOTE_EOF'
+          set -euo pipefail
+          BASE="/opt/sub2api-v028-test"
+          REL="${BASE}/releases/v032-hosting-rc1"
+          STAGE="${BASE}/releases/ci-staging"
+          COMPOSE=(docker compose -f "${BASE}/compose.yml" -f "${REL}/compose.v032-hosting.yml")
+
+          cd "${STAGE}"
+          grep 'sub2api-linux-amd64.tar.gz' SHA256SUMS | sha256sum -c -
+          rm -f sub2api-linux-amd64
+          tar -xzf sub2api-linux-amd64.tar.gz
+          grep 'sub2api-linux-amd64$' SHA256SUMS | sha256sum -c -
+          chmod +x sub2api-linux-amd64
+
+          cp -a "${REL}/sub2api" "${REL}/sub2api.bak-ci"
+          SWAPPED=0
+          rollback() {
+            if [[ "${SWAPPED}" == "1" ]]; then
+              echo "::error::Smoke test failed on oldvps — rolling back gateway binary..."
+              mv -f "${REL}/sub2api.bak-ci" "${REL}/sub2api"
+              "${COMPOSE[@]}" up -d --no-deps --force-recreate gateway || true
+            fi
+          }
+          trap rollback ERR
+
+          mv -f "${STAGE}/sub2api-linux-amd64" "${REL}/sub2api"
+          SWAPPED=1
+          "${COMPOSE[@]}" up -d --no-deps --force-recreate gateway
+
+          echo "Waiting for gateway health..."
+          HEALTHY=0
+          for i in $(seq 1 30); do
+            STATUS=$(docker inspect -f '{{.State.Health.Status}}' sub2api-v028-test-gateway-1 2>/dev/null || echo starting)
+            if [[ "${STATUS}" == "healthy" ]]; then
+              HEALTHY=1
+              break
+            fi
+            sleep 2
+          done
+          [[ "${HEALTHY}" == "1" ]] || { docker logs --tail 40 sub2api-v028-test-gateway-1; exit 1; }
+
+          # Verify running binary commit
+          docker exec sub2api-v028-test-gateway-1 /app/sub2api --version | tee /tmp/oldvps-gw-version.txt
+          grep -q "${EXPECTED_COMMIT}" /tmp/oldvps-gw-version.txt
+
+          # Live E2E smoke through portal proxy container
+          HEALTH_BODY=$(docker exec sub2api-v028-test-portal-1 curl -fsS http://127.0.0.1:8080/health)
+          echo "GET /health => ${HEALTH_BODY}"
+          echo "${HEALTH_BODY}" | grep -q '"ok"'
+
+          ADMIN_PASSWORD=$(grep -E '^ADMIN_PASSWORD=' "${BASE}/.env" | head -n1 | cut -d= -f2-)
+          LOGIN_JSON=$(docker exec sub2api-v028-test-portal-1 curl -fsS -X POST http://127.0.0.1:8080/api/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d "{\"email\":\"v028-test@example.invalid\",\"password\":\"${ADMIN_PASSWORD}\"}")
+          TOKEN=$(printf '%s' "${LOGIN_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("data",{}).get("access_token",""))')
+          [[ -n "${TOKEN}" ]] || { echo "Login did not return access_token"; exit 1; }
+
+          smoke_get() {
+            local path="$1"
+            docker exec sub2api-v028-test-portal-1 curl -fsS -H "Authorization: Bearer ${TOKEN}" "http://127.0.0.1:8080${path}"
+          }
+
+          smoke_get "/api/v1/auth/me" | grep -q '"v028-test@example.invalid"'
+          CARDS_JSON=$(smoke_get "/api/v1/user/hosting/cards")
+          printf '%s' "${CARDS_JSON}" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["data"]
+          assert isinstance(d.get("cards"), list), "user cards must be list"
+          assert all(not c.get("expired") for c in d["cards"]), "expired card leaked in user cards"
+          print(f"user/hosting/cards OK ({len(d[\"cards\"])} active cards)")
+          '
+
+          OV_JSON=$(smoke_get "/api/v1/admin/hosting/overview")
+          printf '%s' "${OV_JSON}" | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["data"]
+          items = d.get("items")
+          assert isinstance(items, list), "overview items must be list"
+          for it in items:
+              assert isinstance(it.get("cards"), list), f"missing cards array for user {it.get(\"user_id\")}"
+              assert all(not c.get("expired") for c in it["cards"]), f"expired card leaked in overview for user {it.get(\"user_id\")}"
+          print(f"admin/hosting/overview OK ({len(items)} active tenants)")
+          '
+
+          smoke_get "/api/v1/admin/hosting/policies" | grep -q '"policies"'
+          smoke_get "/api/v1/admin/hosting/calibration/preview" | grep -q '"recommendations"'
+          smoke_get "/api/v1/groups/available" >/dev/null
+
+          rm -f "${REL}/sub2api.bak-ci" "${STAGE}/sub2api-linux-amd64.tar.gz" "${STAGE}/SHA256SUMS"
+          echo "ALL oldvps backend live smoke checks PASSED!"
+          REMOTE_EOF
