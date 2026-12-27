@@ -208,6 +208,10 @@ type AdminGroup struct {
 	ActiveAccountCount      int64          `json:"active_account_count,omitempty"`
 	RateLimitedAccountCount int64          `json:"rate_limited_account_count,omitempty"`
 
+	// 托管分组归属客户（仅管理员可见，且仅 hosting 类型分组有值）
+	HostingUserID    *int64  `json:"hosting_user_id,omitempty"`
+	HostingUserEmail *string `json:"hosting_user_email,omitempty"`
+
 	// 分组排序
 	SortOrder int `json:"sort_order"`
 }

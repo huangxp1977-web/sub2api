@@ -3,11 +3,13 @@ package admin
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/service"
 	"github.com/gin-gonic/gin"
@@ -296,4 +298,178 @@ func TestGroup_IsHostingType_And_BillingTypeHosting(t *testing.T) {
 	require.False(t, (&service.Group{SubscriptionType: service.SubscriptionTypeSubscription}).IsHostingType())
 	require.False(t, (&service.Group{SubscriptionType: service.SubscriptionTypeStandard}).IsHostingType())
 	require.False(t, (*service.Group)(nil).IsHostingType())
+}
+
+func TestGroupHandlerHosting_UserBindingOnCreateUpdateAndGet(t *testing.T) {
+	setupWithDB := func(repo service.AdminGroupRepository) (*gin.Engine, sqlmock.Sqlmock, func()) {
+		gin.SetMode(gin.TestMode)
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		svc := service.NewAdminService(
+			nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
+		)
+		svc.(interface{ SetPrimaryDB(*sql.DB) }).SetPrimaryDB(db)
+		r := gin.New()
+		h := NewGroupHandler(svc, nil, nil)
+		r.POST("/admin/groups", h.Create)
+		r.PUT("/admin/groups/:id", h.Update)
+		r.GET("/admin/groups/:id", h.GetByID)
+		return r, mock, func() { _ = db.Close() }
+	}
+
+	t.Run("create hosting group with hosting_user_id binds user_allowed_groups and returns hosting_user_id", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub()
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("cust42@example.com"))
+		mock.ExpectExec(`DELETE FROM public\.user_allowed_groups WHERE group_id = \$1 AND user_id <> \$2`).
+			WithArgs(int64(101), int64(42)).
+			WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec(`INSERT INTO public\.user_allowed_groups \(user_id, group_id\) VALUES \(\$1, \$2\) ON CONFLICT DO NOTHING`).
+			WithArgs(int64(42), int64(101)).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		body := `{"name":"cust42@example.com","platform":"anthropic","rate_multiplier":1,"subscription_type":"hosting","hosting_user_id":42}`
+		req := httptest.NewRequest(http.MethodPost, "/admin/groups", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Code int `json:"code"`
+			Data struct {
+				ID               int64   `json:"id"`
+				HostingUserID    *int64  `json:"hosting_user_id"`
+				HostingUserEmail *string `json:"hosting_user_email"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.Equal(t, 0, resp.Code)
+		require.NotNil(t, resp.Data.HostingUserID)
+		require.Equal(t, int64(42), *resp.Data.HostingUserID)
+		require.NotNil(t, resp.Data.HostingUserEmail)
+		require.Equal(t, "cust42@example.com", *resp.Data.HostingUserEmail)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("create hosting group rejects non-positive hosting_user_id", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub()
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		body := `{"name":"bad-user","platform":"anthropic","rate_multiplier":1,"subscription_type":"hosting","hosting_user_id":0}`
+		req := httptest.NewRequest(http.MethodPost, "/admin/groups", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		require.Nil(t, repo.created)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("update hosting group replaces user_allowed_groups owner", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub(&service.Group{
+			ID:               10,
+			Name:             "h10",
+			Platform:         service.PlatformAnthropic,
+			Status:           service.StatusActive,
+			RateMultiplier:   1.0,
+			IsExclusive:      true,
+			SubscriptionType: service.SubscriptionTypeHosting,
+		})
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
+			WithArgs(int64(55)).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("cust55@example.com"))
+		mock.ExpectExec(`DELETE FROM public\.user_allowed_groups WHERE group_id = \$1 AND user_id <> \$2`).
+			WithArgs(int64(10), int64(55)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec(`INSERT INTO public\.user_allowed_groups \(user_id, group_id\) VALUES \(\$1, \$2\) ON CONFLICT DO NOTHING`).
+			WithArgs(int64(55), int64(10)).
+			WillReturnResult(sqlmock.NewResult(1, 1))
+
+		body := `{"hosting_user_id":55}`
+		req := httptest.NewRequest(http.MethodPut, "/admin/groups/10", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Data struct {
+				HostingUserID    *int64  `json:"hosting_user_id"`
+				HostingUserEmail *string `json:"hosting_user_email"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.NotNil(t, resp.Data.HostingUserID)
+		require.Equal(t, int64(55), *resp.Data.HostingUserID)
+		require.NotNil(t, resp.Data.HostingUserEmail)
+		require.Equal(t, "cust55@example.com", *resp.Data.HostingUserEmail)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("standard group ignores hosting_user_id and does not touch user_allowed_groups", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub()
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		body := `{"name":"std-1","platform":"anthropic","rate_multiplier":1,"subscription_type":"standard","hosting_user_id":42}`
+		req := httptest.NewRequest(http.MethodPost, "/admin/groups", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.NotNil(t, repo.created)
+		require.Nil(t, repo.created.HostingUserID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("get hosting group hydrates hosting_user_id and email", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub(&service.Group{
+			ID:               12,
+			Name:             "h12",
+			Platform:         service.PlatformAnthropic,
+			Status:           service.StatusActive,
+			RateMultiplier:   1.0,
+			IsExclusive:      true,
+			SubscriptionType: service.SubscriptionTypeHosting,
+		})
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		mock.ExpectQuery(`(?s)SELECT uag\.group_id, uag\.user_id, u\.email FROM public\.user_allowed_groups uag`).
+			WillReturnRows(sqlmock.NewRows([]string{"group_id", "user_id", "email"}).AddRow(int64(12), int64(77), "owner77@example.com"))
+
+		req := httptest.NewRequest(http.MethodGet, "/admin/groups/12", nil)
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			Data struct {
+				HostingUserID    *int64  `json:"hosting_user_id"`
+				HostingUserEmail *string `json:"hosting_user_email"`
+			} `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		require.NotNil(t, resp.Data.HostingUserID)
+		require.Equal(t, int64(77), *resp.Data.HostingUserID)
+		require.NotNil(t, resp.Data.HostingUserEmail)
+		require.Equal(t, "owner77@example.com", *resp.Data.HostingUserEmail)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
 }

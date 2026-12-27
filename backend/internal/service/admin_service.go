@@ -259,7 +259,8 @@ type CreateGroupInput struct {
 	RateMultiplier            float64
 	IsExclusive               bool
 	PortalKeyHidden           bool
-	SubscriptionType          string   // standard/subscription
+	SubscriptionType          string   // standard/subscription/hosting
+	HostingUserID             *int64   // 托管分组归属客户 ID（仅 hosting 类型使用）
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)
@@ -345,7 +346,8 @@ type UpdateGroupInput struct {
 	IsExclusive               *bool
 	PortalKeyHidden           *bool
 	Status                    string
-	SubscriptionType          string   // standard/subscription
+	SubscriptionType          string   // standard/subscription/hosting
+	HostingUserID             *int64   // 托管分组归属客户 ID（仅 hosting 类型使用）
 	DailyLimitUSD             *float64 // 日限额 (USD)
 	WeeklyLimitUSD            *float64 // 周限额 (USD)
 	MonthlyLimitUSD           *float64 // 月限额 (USD)

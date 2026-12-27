@@ -37,6 +37,8 @@ type Group struct {
 	DuplicateOperationID string
 
 	SubscriptionType    string
+	HostingUserID       *int64
+	HostingUserEmail    *string
 	DailyLimitUSD       *float64
 	WeeklyLimitUSD      *float64
 	MonthlyLimitUSD     *float64
