@@ -79,9 +79,28 @@ func (r *Runtime) ReadUserT3UsageLimits(ctx context.Context, userID int64, now t
 		return nil, err
 	}
 
-	accounts := make([]T3UsageLimitAccount, 0, len(cards))
+	candidates := make([]Card, 0, len(cards))
 	for _, card := range cards {
 		if expired, pending := cardTerm(card, now); expired || pending != "" {
+			continue
+		}
+		candidates = append(candidates, card)
+	}
+	if len(candidates) == 0 {
+		return []T3UsageLimitAccount{}, nil
+	}
+
+	activeEmails, err := r.ActiveBoundAccountEmails(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	accounts := make([]T3UsageLimitAccount, 0, len(candidates))
+	for _, card := range candidates {
+		if card.BoundAccountID == nil {
+			continue
+		}
+		if _, ok := activeEmails[*card.BoundAccountID]; !ok {
 			continue
 		}
 
@@ -133,7 +152,7 @@ func (r *Runtime) ReadUserT3UsageLimits(ctx context.Context, userID int64, now t
 		}
 		accounts = append(accounts, T3UsageLimitAccount{
 			ID:      T3OpaqueCardID(card.CardID),
-			Label:   fmt.Sprintf("Claude 卡 %d", card.Ordinal),
+			Label:   fmt.Sprintf("Claude 卡 %d", len(accounts)+1),
 			Windows: windows,
 		})
 	}

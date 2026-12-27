@@ -40,7 +40,8 @@ func scanCard(s rowScanner) (Card, error) {
 	var c Card
 	var plan sql.NullString
 	var expires sql.NullTime
-	err := s.Scan(&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent)
+	var boundAccount sql.NullInt64
+	err := s.Scan(&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent, &boundAccount)
 	if plan.Valid {
 		p := plan.String
 		c.PlanCode = &p
@@ -49,6 +50,10 @@ func scanCard(s rowScanner) (Card, error) {
 		e := expires.Time
 		c.ExpiresAt = &e
 	}
+	if boundAccount.Valid {
+		id := boundAccount.Int64
+		c.BoundAccountID = &id
+	}
 	return c, err
 }
 
@@ -56,7 +61,7 @@ type rowScanner interface {
 	Scan(dest ...any) error
 }
 
-const cardColumns = `card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current`
+const cardColumns = `card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id`
 
 // CreateCard returns the stored card row. Idempotency follows spec 593
 // 2.1.1.4: same business event key (evidence_ref) with same term values is a
@@ -89,11 +94,15 @@ func (r *Runtime) CreateCard(ctx context.Context, card Card) (Card, error) {
 	if card.PlanCode != nil {
 		plan = *card.PlanCode
 	}
+	var boundAccount any
+	if card.BoundAccountID != nil {
+		boundAccount = *card.BoundAccountID
+	}
 	var id int64
 	err = queryRow(ctx, r.qu,
-		`INSERT INTO hosting.card (user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref)
-			VALUES ($1,$2,$3,$4,$5,$6) RETURNING card_id`,
-		[]any{&id}, card.UserID, card.Ordinal, plan, card.EffectiveAt, card.ExpiresAt, card.EvidenceRef)
+		`INSERT INTO hosting.card (user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, bound_account_id)
+			VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING card_id`,
+		[]any{&id}, card.UserID, card.Ordinal, plan, card.EffectiveAt, card.ExpiresAt, card.EvidenceRef, boundAccount)
 	if err != nil {
 		// Concurrent duplicate of the same business event: re-check idempotently.
 		if strings.Contains(err.Error(), "duplicate key") {
@@ -113,8 +122,9 @@ func (r *Runtime) CardByID(ctx context.Context, cardID int64) (Card, error) {
 	var c Card
 	var plan sql.NullString
 	var expires sql.NullTime
+	var boundAccount sql.NullInt64
 	err := queryRow(ctx, r.qu, `SELECT `+cardColumns+` FROM hosting.card WHERE card_id=$1`,
-		[]any{&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent}, cardID)
+		[]any{&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent, &boundAccount}, cardID)
 	if plan.Valid {
 		p := plan.String
 		c.PlanCode = &p
@@ -122,6 +132,10 @@ func (r *Runtime) CardByID(ctx context.Context, cardID int64) (Card, error) {
 	if expires.Valid {
 		e := expires.Time
 		c.ExpiresAt = &e
+	}
+	if boundAccount.Valid {
+		id := boundAccount.Int64
+		c.BoundAccountID = &id
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return Card{}, ErrCardNotFound
@@ -138,8 +152,9 @@ func (r *Runtime) CardByIDForUser(ctx context.Context, userID int64, ordinal int
 	var c Card
 	var plan sql.NullString
 	var expires sql.NullTime
+	var boundAccount sql.NullInt64
 	err := queryRow(ctx, r.qu, `SELECT `+cardColumns+` FROM hosting.card WHERE user_id=$1 AND ordinal=$2`,
-		[]any{&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent}, userID, ordinal)
+		[]any{&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent, &boundAccount}, userID, ordinal)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Card{}, ErrCardNotFound
@@ -154,7 +169,43 @@ func (r *Runtime) CardByIDForUser(ctx context.Context, userID int64, ordinal int
 		e := expires.Time
 		c.ExpiresAt = &e
 	}
+	if boundAccount.Valid {
+		id := boundAccount.Int64
+		c.BoundAccountID = &id
+	}
 	return c, nil
+}
+
+// FindActiveCardByBoundAccount returns the latest unexpired card bound to accountID for userID, or nil if none exists.
+func (r *Runtime) FindActiveCardByBoundAccount(ctx context.Context, userID, accountID int64, now time.Time) (*Card, error) {
+	var c Card
+	var plan sql.NullString
+	var expires sql.NullTime
+	var boundAccount sql.NullInt64
+	err := queryRow(ctx, r.qu, `SELECT `+cardColumns+` FROM hosting.card
+		WHERE user_id=$1 AND bound_account_id=$2 AND expires_at IS NOT NULL AND expires_at>$3
+		ORDER BY ordinal DESC, card_id DESC LIMIT 1`,
+		[]any{&c.CardID, &c.UserID, &c.Ordinal, &plan, &c.EffectiveAt, &expires, &c.EvidenceRef, &c.IsCurrent, &boundAccount},
+		userID, accountID, now.UTC())
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if plan.Valid {
+		p := plan.String
+		c.PlanCode = &p
+	}
+	if expires.Valid {
+		e := expires.Time
+		c.ExpiresAt = &e
+	}
+	if boundAccount.Valid {
+		id := boundAccount.Int64
+		c.BoundAccountID = &id
+	}
+	return &c, nil
 }
 
 // ListCards returns the user's cards ordered by ordinal (display contract).

@@ -73,8 +73,18 @@ func selectRequestAdmission(ctx context.Context, db requestAdmissionDB, userID i
 	}
 
 	reader := NewRuntime(tx)
+	activeEmails, err := reader.ActiveBoundAccountEmails(ctx, lockedID)
+	if err != nil {
+		return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: load active bound accounts: %w", err)
+	}
 	decision := Admission{Blocked: []BlockReason{BlockCardNotFound}}
 	for _, card := range cards[start:] {
+		if card.BoundAccountID == nil {
+			continue
+		}
+		if _, ok := activeEmails[*card.BoundAccountID]; !ok {
+			continue
+		}
 		decision, err = reader.checkCardAdmission(ctx, card, now)
 		if err != nil {
 			return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: check request selection card: %w", err)
