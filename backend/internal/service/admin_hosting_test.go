@@ -58,15 +58,15 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
 			WithArgs(int64(7)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-				AddRow(int64(11), int64(7), 1, "default", prevEff, prevExp, "order:1", true))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+				AddRow(int64(11), int64(7), 1, "default", prevEff, prevExp, "order:1", true, nil))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
 			WithArgs(int64(7), 2).
 			WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`INSERT INTO hosting\.card`).
-			WithArgs(int64(7), 2, "default", wantEffUTC, &wantExpUTC, "order:2").
+			WithArgs(int64(7), 2, "default", wantEffUTC, &wantExpUTC, "order:2", nil).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(12)))
 		mock.ExpectCommit()
 
@@ -111,14 +111,14 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
 			WithArgs(int64(7)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
 			WithArgs(int64(7), 1).
 			WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`INSERT INTO hosting\.card`).
-			WithArgs(int64(7), 1, "default", eff, &wantExpUTC, "order:active").
+			WithArgs(int64(7), 1, "default", eff, &wantExpUTC, "order:active", nil).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(13)))
 		mock.ExpectQuery(`SELECT user_id FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(13)).
@@ -641,10 +641,10 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*WHERE.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(200)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)).AddRow(int64(15)))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true))
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true, nil))
 		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM user_allowed_groups uag\s+JOIN groups g ON g\.id = uag\.group_id\s+WHERE uag\.user_id = ANY\(\$1\)\s+AND uag\.group_id <> \$2\s+AND g\.deleted_at IS NULL\s+AND g\.status = \$3\s+AND g\.subscription_type = \$4\s*\)`).
 			WithArgs(pq.Array([]int64{7, 15}), int64(200), StatusActive, SubscriptionTypeHosting).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
@@ -743,10 +743,10 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(202)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-				AddRow(int64(12), int64(7), 1, "default", now.Add(-60*24*time.Hour), now.Add(-30*24*time.Hour), "expired:1", false))
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+				AddRow(int64(12), int64(7), 1, "default", now.Add(-60*24*time.Hour), now.Add(-30*24*time.Hour), "expired:1", false, nil))
 		mock.ExpectRollback()
 
 		_, err = svc.ConvertGroupToHosting(context.Background(), 202, ConvertGroupToHostingInput{UserID: 7})
@@ -776,10 +776,10 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 		mock.ExpectQuery(`(?s)SELECT id FROM users.*ORDER BY id\s+FOR UPDATE`).
 			WithArgs(int64(7), int64(203)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
-		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
-			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true))
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+				AddRow(int64(12), int64(7), 1, "default", eff, exp, "order:1", true, nil))
 		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM user_allowed_groups uag`).
 			WithArgs(pq.Array([]int64{7}), int64(203), StatusActive, SubscriptionTypeHosting).
 			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))

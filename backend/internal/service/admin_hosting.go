@@ -141,7 +141,7 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 		}
 
 		rt := hosting.NewRuntime(tx)
-		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent)
+		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +149,7 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 			return nil, fmt.Errorf("commit issue hosting card tx: %w", commitErr)
 		}
 	} else {
-		created, err = issueCardWithRuntime(ctx, s.hostingRuntime, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent)
+		created, err = issueCardWithRuntime(ctx, s.hostingRuntime, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -161,6 +161,40 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 	return &created, nil
 }
 
+// staggerEffectiveAt returns base unchanged when no unexpired card shares an
+// effective_at within 60 seconds of base; otherwise it advances from the latest
+// unexpired card in the same batch by a deterministic 10–30 minute offset.
+func staggerEffectiveAt(existing []hosting.Card, base time.Time, seed int64, now time.Time) time.Time {
+	base = base.UTC().Truncate(time.Microsecond)
+	hasCollision := false
+	latest := base
+	for i := range existing {
+		c := existing[i]
+		if c.ExpiresAt == nil || !c.ExpiresAt.After(now) {
+			continue
+		}
+		diff := c.EffectiveAt.Sub(base)
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff <= time.Minute {
+			hasCollision = true
+		}
+		if !c.EffectiveAt.Before(base.Add(-time.Minute)) && c.EffectiveAt.Before(base.Add(24*time.Hour)) && c.EffectiveAt.After(latest) {
+			latest = c.EffectiveAt
+		}
+	}
+	if !hasCollision {
+		return base
+	}
+	h := seed * 2654435761
+	if h < 0 {
+		h = -h
+	}
+	stepSecs := 600 + (h % 1201) // 10..30 minutes
+	return latest.Add(time.Duration(stepSecs) * time.Second).UTC().Truncate(time.Microsecond)
+}
+
 func issueCardWithRuntime(
 	ctx context.Context,
 	rt *hosting.Runtime,
@@ -170,6 +204,7 @@ func issueCardWithRuntime(
 	expiresAt time.Time,
 	evidenceRef string,
 	setCurrent bool,
+	boundAccountID *int64,
 ) (hosting.Card, error) {
 	cards, err := rt.ListCards(ctx, userID)
 	if err != nil {
@@ -181,15 +216,25 @@ func issueCardWithRuntime(
 			maxOrdinal = cards[i].Ordinal
 		}
 	}
+	seed := int64(maxOrdinal + 1)
+	if boundAccountID != nil && *boundAccountID > 0 {
+		seed = *boundAccountID
+	}
+	staggered := staggerEffectiveAt(cards, effectiveAt, seed, time.Now().UTC())
+	if !staggered.Equal(effectiveAt) {
+		effectiveAt = staggered
+		expiresAt = hosting.BeijingCalendarMonthExpiry(effectiveAt)
+	}
 	planCopy := planCode
 	expCopy := expiresAt
 	created, err := rt.CreateCard(ctx, hosting.Card{
-		UserID:      userID,
-		Ordinal:     maxOrdinal + 1,
-		PlanCode:    &planCopy,
-		EffectiveAt: effectiveAt,
-		ExpiresAt:   &expCopy,
-		EvidenceRef: evidenceRef,
+		UserID:         userID,
+		Ordinal:        maxOrdinal + 1,
+		PlanCode:       &planCopy,
+		EffectiveAt:    effectiveAt,
+		ExpiresAt:      &expCopy,
+		EvidenceRef:    evidenceRef,
+		BoundAccountID: boundAccountID,
 	})
 	if err != nil {
 		return hosting.Card{}, err
@@ -201,6 +246,101 @@ func issueCardWithRuntime(
 		created.IsCurrent = true
 	}
 	return created, nil
+}
+
+// syncHostingCardsForAccount ensures that when a native Claude account
+// (platform='anthropic', type IN ('oauth', 'setup-token')) is bound to one or
+// more active hosting groups, each bound user has a 1:1 unexpired hosting card
+// attached to this account. Idempotent across repeated updates.
+func (s *adminServiceImpl) syncHostingCardsForAccount(ctx context.Context, account *Account, groupIDs []int64) error {
+	if s == nil || s.primaryDB == nil || account == nil || account.ID <= 0 || len(groupIDs) == 0 {
+		return nil
+	}
+	if account.Platform != PlatformAnthropic || (account.Type != AccountTypeOAuth && account.Type != AccountTypeSetupToken) {
+		return nil
+	}
+
+	rows, err := s.primaryDB.QueryContext(ctx, `
+		SELECT g.id, uag.user_id
+		FROM public.groups g
+		JOIN public.user_allowed_groups uag ON uag.group_id = g.id
+		WHERE g.id = ANY($1)
+			AND g.subscription_type = 'hosting'
+			AND g.status = 'active'
+			AND g.deleted_at IS NULL
+		ORDER BY g.id ASC, uag.user_id ASC`, pq.Array(groupIDs))
+	if err != nil {
+		return fmt.Errorf("lookup hosting groups for account %d: %w", account.ID, err)
+	}
+	type binding struct {
+		groupID int64
+		userID  int64
+	}
+	var targets []binding
+	for rows.Next() {
+		var b binding
+		if scanErr := rows.Scan(&b.groupID, &b.userID); scanErr != nil {
+			rows.Close()
+			return scanErr
+		}
+		targets = append(targets, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	baseEff := account.CreatedAt.UTC().Truncate(time.Microsecond)
+	if baseEff.IsZero() {
+		baseEff = now
+	}
+	baseExp := hosting.BeijingCalendarMonthExpiry(baseEff)
+	accountID := account.ID
+
+	for _, t := range targets {
+		tx, txErr := s.primaryDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if txErr != nil {
+			return fmt.Errorf("begin sync hosting card tx: %w", txErr)
+		}
+		var lockedUserID int64
+		if lockErr := tx.QueryRowContext(ctx,
+			`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,
+			t.userID,
+		).Scan(&lockedUserID); lockErr != nil {
+			_ = tx.Rollback()
+			if errors.Is(lockErr, sql.ErrNoRows) {
+				continue
+			}
+			return fmt.Errorf("lock user %d for hosting card sync: %w", t.userID, lockErr)
+		}
+
+		rt := hosting.NewRuntime(tx)
+		existing, findErr := rt.FindActiveCardByBoundAccount(ctx, t.userID, accountID, now)
+		if findErr != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("check existing bound hosting card: %w", findErr)
+		}
+		if existing != nil {
+			if commitErr := tx.Commit(); commitErr != nil {
+				return commitErr
+			}
+			continue
+		}
+
+		evidenceRef := fmt.Sprintf("auto:account:%d:group:%d", accountID, t.groupID)
+		if _, issueErr := issueCardWithRuntime(ctx, rt, t.userID, "default", baseEff, baseExp, evidenceRef, false, &accountID); issueErr != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("auto-issue hosting card for account %d user %d: %w", accountID, t.userID, issueErr)
+		}
+		if commitErr := tx.Commit(); commitErr != nil {
+			return fmt.Errorf("commit sync hosting card tx: %w", commitErr)
+		}
+	}
+	return nil
 }
 
 // ListHostingCards returns a user's hosting cards and live 5h/7d window states.

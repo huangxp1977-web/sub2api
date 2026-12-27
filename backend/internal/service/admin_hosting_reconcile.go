@@ -267,12 +267,13 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 			if items[i].CardCount <= 0 {
 				continue
 			}
-			cards, err := s.hostingRuntime.ReadUserPortalCards(ctx, items[i].UserID, now)
+			cards, err := s.hostingRuntime.ReadAdminPortalCards(ctx, items[i].UserID, now)
 			if err != nil {
 				return nil, fmt.Errorf("read hosting overview portal cards for user %d: %w", items[i].UserID, err)
 			}
 			if cards != nil {
 				items[i].Cards = cards
+				items[i].CardCount = len(cards)
 			}
 		}
 	}
