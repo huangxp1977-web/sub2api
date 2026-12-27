@@ -61,12 +61,12 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
-				AddRow(int64(11), int64(7), 1, "default", prevEff, prevExp, "order:1", true, nil))
+				AddRow(int64(11), int64(7), 1, "default", prevEff, prevExp, "order:1", true, int64(501)))
 		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
 			WithArgs(int64(7), 2).
 			WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`INSERT INTO hosting\.card`).
-			WithArgs(int64(7), 2, "default", wantEffUTC, &wantExpUTC, "order:2", nil).
+			WithArgs(int64(7), 2, "default", wantEffUTC, &wantExpUTC, "order:2", int64(501)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(12)))
 		mock.ExpectCommit()
 
@@ -114,11 +114,14 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(7)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(502), "active@example.com"))
 		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
 			WithArgs(int64(7), 1).
 			WillReturnError(sql.ErrNoRows)
 		mock.ExpectQuery(`INSERT INTO hosting\.card`).
-			WithArgs(int64(7), 1, "default", eff, &wantExpUTC, "order:active", nil).
+			WithArgs(int64(7), 1, "default", eff, &wantExpUTC, "order:active", int64(502)).
 			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(13)))
 		mock.ExpectQuery(`SELECT user_id FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(13)).

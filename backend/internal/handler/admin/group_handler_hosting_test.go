@@ -325,6 +325,9 @@ func TestGroupHandlerHosting_UserBindingOnCreateUpdateAndGet(t *testing.T) {
 		mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("cust42@example.com"))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.user_allowed_groups uag`).
+			WithArgs(int64(42), int64(0), service.StatusActive, service.SubscriptionTypeHosting).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec(`DELETE FROM public\.user_allowed_groups WHERE group_id = \$1 AND user_id <> \$2`).
 			WithArgs(int64(101), int64(42)).
 			WillReturnResult(sqlmock.NewResult(0, 0))
@@ -390,6 +393,9 @@ func TestGroupHandlerHosting_UserBindingOnCreateUpdateAndGet(t *testing.T) {
 		mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
 			WithArgs(int64(55)).
 			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("cust55@example.com"))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.user_allowed_groups uag`).
+			WithArgs(int64(55), int64(10), service.StatusActive, service.SubscriptionTypeHosting).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectExec(`DELETE FROM public\.user_allowed_groups WHERE group_id = \$1 AND user_id <> \$2`).
 			WithArgs(int64(10), int64(55)).
 			WillReturnResult(sqlmock.NewResult(0, 1))
@@ -470,6 +476,30 @@ func TestGroupHandlerHosting_UserBindingOnCreateUpdateAndGet(t *testing.T) {
 		require.Equal(t, int64(77), *resp.Data.HostingUserID)
 		require.NotNil(t, resp.Data.HostingUserEmail)
 		require.Equal(t, "owner77@example.com", *resp.Data.HostingUserEmail)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("create hosting group rejects user who already owns another active hosting group without creating orphan", func(t *testing.T) {
+		repo := newHostingAdminGroupRepoStub()
+		router, mock, cleanup := setupWithDB(repo)
+		defer cleanup()
+
+		mock.ExpectQuery(`SELECT email FROM public\.users WHERE id = \$1 AND deleted_at IS NULL`).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("cust42@example.com"))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.user_allowed_groups uag`).
+			WithArgs(int64(42), int64(0), service.StatusActive, service.SubscriptionTypeHosting).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+
+		body := `{"name":"dup-hosting","platform":"anthropic","rate_multiplier":1,"subscription_type":"hosting","hosting_user_id":42}`
+		req := httptest.NewRequest(http.MethodPost, "/admin/groups", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+
+		router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+		require.Nil(t, repo.created)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

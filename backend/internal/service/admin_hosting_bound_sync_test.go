@@ -80,9 +80,9 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 		mock.ExpectQuery(`SELECT id FROM public\.users WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
-		mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND bound_account_id=\$2`).
-			WithArgs(int64(42), int64(501), sqlmock.AnyArg()).
-			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM hosting\.card WHERE user_id=\$1 AND bound_account_id=\$2\)`).
+			WithArgs(int64(42), int64(501)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{
@@ -106,7 +106,7 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
-	t.Run("idempotent when account already has an active bound card", func(t *testing.T) {
+	t.Run("idempotent when account already has any bound card including expired", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
 		defer db.Close()
@@ -120,18 +120,16 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 		mock.ExpectQuery(`SELECT id FROM public\.users WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
 			WithArgs(int64(42)).
 			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
-		mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND bound_account_id=\$2`).
-			WithArgs(int64(42), int64(501), sqlmock.AnyArg()).
-			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
-			}).AddRow(int64(900), int64(42), 1, "default", createdAt, exp, "auto:account:501:group:10", true, int64(501)))
+		mock.ExpectQuery(`SELECT EXISTS \(SELECT 1 FROM hosting\.card WHERE user_id=\$1 AND bound_account_id=\$2\)`).
+			WithArgs(int64(42), int64(501)).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 		mock.ExpectCommit()
 
 		err = svc.syncHostingCardsForAccount(context.Background(), &Account{
 			ID:        501,
 			Platform:  PlatformAnthropic,
 			Type:      AccountTypeOAuth,
-			CreatedAt: createdAt,
+			CreatedAt: createdAt.AddDate(0, -3, 0), // older than 1 month
 		}, []int64{10})
 		require.NoError(t, err)
 		require.NoError(t, mock.ExpectationsWereMet())

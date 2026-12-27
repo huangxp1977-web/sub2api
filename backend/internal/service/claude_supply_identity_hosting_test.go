@@ -141,8 +141,11 @@ func newTestHostingAdmission(t *testing.T, userID, cardID int64) hosting.Request
 	mock.ExpectBegin()
 	mock.ExpectQuery(`SELECT id FROM public\.users`).WithArgs(userID).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userID))
 	mock.ExpectQuery(`FROM hosting\.card`).WithArgs(userID).WillReturnRows(
-		sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-			AddRow(cardID, userID, 1, "pro", eff, exp, "ev-card", true))
+		sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+			AddRow(cardID, userID, 1, "pro", eff, exp, "ev-card", true, int64(501)))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		WithArgs(userID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(501), "c@example.com"))
 	mock.ExpectQuery(`FROM hosting\.card_window`).WithArgs(cardID, "5h", sqlmock.AnyArg()).WillReturnRows(
 		sqlmock.NewRows([]string{"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref"}).
 			AddRow(int64(1), cardID, "5h", winStart, winStart.Add(5*time.Hour), 10.0, "verified", "ev-5h"))

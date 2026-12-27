@@ -18,12 +18,13 @@ import (
 
 // IssueHostingCardInput represents input for issuing or renewing a hosting card for a user.
 type IssueHostingCardInput struct {
-	UserID       int64
-	EffectiveAt  time.Time
-	EvidenceRef  string
-	PlanCode     string // 可选，默认 "default"
-	SetCurrent   bool
-	ActorAdminID int64
+	UserID         int64
+	EffectiveAt    time.Time
+	EvidenceRef    string
+	PlanCode       string // 可选，默认 "default"
+	SetCurrent     bool
+	BoundAccountID *int64 // 可选；留空时自动沿用当前卡或托管组内活跃 Claude 账号
+	ActorAdminID   int64
 }
 
 // PublishHostingPolicyInput represents input for publishing an append-only hosting quota policy version.
@@ -141,7 +142,7 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 		}
 
 		rt := hosting.NewRuntime(tx)
-		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, nil)
+		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, input.BoundAccountID)
 		if err != nil {
 			return nil, err
 		}
@@ -149,7 +150,7 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 			return nil, fmt.Errorf("commit issue hosting card tx: %w", commitErr)
 		}
 	} else {
-		created, err = issueCardWithRuntime(ctx, s.hostingRuntime, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, nil)
+		created, err = issueCardWithRuntime(ctx, s.hostingRuntime, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, input.BoundAccountID)
 		if err != nil {
 			return nil, err
 		}
@@ -211,9 +212,32 @@ func issueCardWithRuntime(
 		return hosting.Card{}, fmt.Errorf("list hosting cards: %w", err)
 	}
 	maxOrdinal := 0
+	var fallbackBoundAccountID *int64
 	for i := range cards {
 		if cards[i].Ordinal > maxOrdinal {
 			maxOrdinal = cards[i].Ordinal
+		}
+		if cards[i].BoundAccountID != nil {
+			if cards[i].IsCurrent || fallbackBoundAccountID == nil {
+				id := *cards[i].BoundAccountID
+				fallbackBoundAccountID = &id
+			}
+		}
+	}
+	if boundAccountID == nil && fallbackBoundAccountID != nil {
+		boundAccountID = fallbackBoundAccountID
+	}
+	if boundAccountID == nil {
+		if activeEmails, emailErr := rt.ActiveBoundAccountEmails(ctx, userID); emailErr == nil && len(activeEmails) > 0 {
+			var minID int64
+			for id := range activeEmails {
+				if minID == 0 || id < minID {
+					minID = id
+				}
+			}
+			if minID > 0 {
+				boundAccountID = &minID
+			}
 		}
 	}
 	seed := int64(maxOrdinal + 1)
@@ -319,12 +343,12 @@ func (s *adminServiceImpl) syncHostingCardsForAccount(ctx context.Context, accou
 		}
 
 		rt := hosting.NewRuntime(tx)
-		existing, findErr := rt.FindActiveCardByBoundAccount(ctx, t.userID, accountID, now)
+		exists, findErr := rt.HasAnyCardForBoundAccount(ctx, t.userID, accountID)
 		if findErr != nil {
 			_ = tx.Rollback()
 			return fmt.Errorf("check existing bound hosting card: %w", findErr)
 		}
-		if existing != nil {
+		if exists {
 			if commitErr := tx.Commit(); commitErr != nil {
 				return commitErr
 			}

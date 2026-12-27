@@ -101,7 +101,7 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 	return group, nil
 }
 
-func (s *adminServiceImpl) bindHostingGroupUser(ctx context.Context, groupID, userID int64) (string, error) {
+func (s *adminServiceImpl) validateHostingGroupUser(ctx context.Context, excludeGroupID, userID int64) (string, error) {
 	if s.primaryDB == nil {
 		return "", nil
 	}
@@ -115,19 +115,42 @@ func (s *adminServiceImpl) bindHostingGroupUser(ctx context.Context, groupID, us
 		}
 		return "", fmt.Errorf("load hosting user %d: %w", userID, err)
 	}
+	var hasOther bool
+	if err := s.primaryDB.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM public.user_allowed_groups uag
+			JOIN public.groups g ON g.id = uag.group_id
+			WHERE uag.user_id = $1
+				AND uag.group_id <> $2
+				AND g.deleted_at IS NULL
+				AND g.status = $3
+				AND g.subscription_type = $4
+		)`, userID, excludeGroupID, StatusActive, SubscriptionTypeHosting).Scan(&hasOther); err != nil {
+		return "", fmt.Errorf("check hosting group limit for user %d: %w", userID, err)
+	}
+	if hasOther {
+		return "", infraerrors.Conflict("USER_HOSTING_GROUP_LIMIT_EXCEEDED", "user already has another active hosting group")
+	}
+	return email, nil
+}
+
+func (s *adminServiceImpl) bindHostingGroupUser(ctx context.Context, groupID, userID int64) error {
+	if s.primaryDB == nil {
+		return nil
+	}
 	if _, err := s.primaryDB.ExecContext(ctx,
 		`DELETE FROM public.user_allowed_groups WHERE group_id = $1 AND user_id <> $2`,
 		groupID, userID,
 	); err != nil {
-		return "", fmt.Errorf("clear previous hosting group owner: %w", err)
+		return fmt.Errorf("clear previous hosting group owner: %w", err)
 	}
 	if _, err := s.primaryDB.ExecContext(ctx,
 		`INSERT INTO public.user_allowed_groups (user_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
 		userID, groupID,
 	); err != nil {
-		return "", fmt.Errorf("bind hosting group owner: %w", err)
+		return fmt.Errorf("bind hosting group owner: %w", err)
 	}
-	return email, nil
+	return nil
 }
 
 func (s *adminServiceImpl) hydrateHostingGroupUsers(ctx context.Context, groups []Group) {
@@ -596,12 +619,20 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	weeklyLimit := normalizeLimit(input.WeeklyLimitUSD)
 	monthlyLimit := normalizeLimit(input.MonthlyLimitUSD)
 	fallbackGroupID := input.FallbackGroupID
+	var validatedHostingUserEmail string
 	if subscriptionType == SubscriptionTypeHosting {
 		if platform != PlatformAnthropic {
 			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
 		}
-		if input.HostingUserID != nil && *input.HostingUserID <= 0 {
-			return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+		if input.HostingUserID != nil {
+			if *input.HostingUserID <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+			}
+			var valErr error
+			validatedHostingUserEmail, valErr = s.validateHostingGroupUser(ctx, 0, *input.HostingUserID)
+			if valErr != nil {
+				return nil, valErr
+			}
 		}
 		if fallbackGroupID != nil && *fallbackGroupID > 0 {
 			return nil, infraerrors.BadRequest("FALLBACK_GROUP_UNSUPPORTED", "hosting groups cannot set fallback group")
@@ -841,14 +872,20 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	}
 
 	if group.IsHostingType() && input.HostingUserID != nil && *input.HostingUserID > 0 {
-		email, err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID)
-		if err != nil {
+		if err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID); err != nil {
 			return nil, err
 		}
 		uid := *input.HostingUserID
 		group.HostingUserID = &uid
-		if email != "" {
-			group.HostingUserEmail = &email
+		if validatedHostingUserEmail != "" {
+			group.HostingUserEmail = &validatedHostingUserEmail
+		}
+	}
+	if group.IsHostingType() && len(accountIDsToCopy) > 0 && s.accountRepo != nil {
+		for _, accID := range accountIDsToCopy {
+			if acc, getErr := s.accountRepo.GetByID(ctx, accID); getErr == nil && acc != nil {
+				_ = s.syncHostingCardsForAccount(ctx, acc, []int64{group.ID})
+			}
 		}
 	}
 
@@ -1029,12 +1066,20 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.MonthlyLimitUSD != nil {
 		group.MonthlyLimitUSD = normalizeLimit(input.MonthlyLimitUSD)
 	}
+	var validatedHostingUserEmail string
 	if group.IsHostingType() {
 		if group.Platform != PlatformAnthropic {
 			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
 		}
-		if input.HostingUserID != nil && *input.HostingUserID <= 0 {
-			return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+		if input.HostingUserID != nil {
+			if *input.HostingUserID <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+			}
+			var valErr error
+			validatedHostingUserEmail, valErr = s.validateHostingGroupUser(ctx, group.ID, *input.HostingUserID)
+			if valErr != nil {
+				return nil, valErr
+			}
 		}
 		group.IsExclusive = true
 		group.DailyLimitUSD = nil
@@ -1377,14 +1422,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	}
 
 	if group.IsHostingType() && input.HostingUserID != nil && *input.HostingUserID > 0 {
-		email, err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID)
-		if err != nil {
+		if err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID); err != nil {
 			return nil, err
 		}
 		uid := *input.HostingUserID
 		group.HostingUserID = &uid
-		if email != "" {
-			group.HostingUserEmail = &email
+		if validatedHostingUserEmail != "" {
+			group.HostingUserEmail = &validatedHostingUserEmail
 		}
 		if s.authCacheInvalidator != nil {
 			s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, group.ID)
@@ -1394,6 +1438,13 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		s.hydrateHostingGroupUsers(ctx, slice)
 		group.HostingUserID = slice[0].HostingUserID
 		group.HostingUserEmail = slice[0].HostingUserEmail
+	}
+	if group.IsHostingType() && len(accountIDsToCopy) > 0 && s.accountRepo != nil {
+		for _, accID := range accountIDsToCopy {
+			if acc, getErr := s.accountRepo.GetByID(ctx, accID); getErr == nil && acc != nil {
+				_ = s.syncHostingCardsForAccount(ctx, acc, []int64{group.ID})
+			}
+		}
 	}
 
 	return group, nil

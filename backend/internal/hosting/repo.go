@@ -176,6 +176,17 @@ func (r *Runtime) CardByIDForUser(ctx context.Context, userID int64, ordinal int
 	return c, nil
 }
 
+// HasAnyCardForBoundAccount reports whether any card (active or expired) is
+// already bound to (userID, accountID). Used by account-assignment auto-sync so
+// updating an account older than 1 month never mints duplicate expired cards.
+func (r *Runtime) HasAnyCardForBoundAccount(ctx context.Context, userID, accountID int64) (bool, error) {
+	var exists bool
+	err := queryRow(ctx, r.qu,
+		`SELECT EXISTS (SELECT 1 FROM hosting.card WHERE user_id=$1 AND bound_account_id=$2)`,
+		[]any{&exists}, userID, accountID)
+	return exists, err
+}
+
 // FindActiveCardByBoundAccount returns the latest unexpired card bound to accountID for userID, or nil if none exists.
 func (r *Runtime) FindActiveCardByBoundAccount(ctx context.Context, userID, accountID int64, now time.Time) (*Card, error) {
 	var c Card

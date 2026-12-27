@@ -326,4 +326,67 @@ func TestBoundAccount_HardCutoffAdmissionAndSelectRequestSkipsDeletedAccount(t *
 			t.Fatalf("sqlmock: %v", err)
 		}
 	})
+
+	t.Run("select_request_admission_falls_back_to_earlier_card_when_is_current_bound_account_deleted", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		if err != nil {
+			t.Fatalf("sqlmock.New: %v", err)
+		}
+		defer db.Close()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(`SELECT id FROM public\.users WHERE id=\$1 FOR NO KEY UPDATE`).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(42)))
+		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal FOR SHARE`).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).
+				AddRow(int64(421), int64(42), 1, "default", eff, exp, "ev:c421", false, int64(901)). // active account -> fallback target
+				AddRow(int64(422), int64(42), 2, "default", eff, exp, "ev:c422", true, int64(902)))  // is_current but account deleted!
+
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(42)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(901), "fallback@example.com"))
+
+		w5s, w5e := now.Add(-time.Hour), now.Add(4*time.Hour)
+		mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+			WithArgs(int64(421), string(Window5h), now).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
+			}).AddRow(int64(701), int64(421), string(Window5h), w5s, w5e, 30.0, string(CoverageVerified), "ev:w5"))
+		mock.ExpectQuery(`(?s)SELECT COALESCE\(SUM\(w\.amount\) FILTER`).
+			WithArgs(int64(421), int64(42), w5s, w5e).
+			WillReturnRows(sqlmock.NewRows([]string{"used", "complete"}).AddRow(5.0, true))
+
+		w7s, w7e := now.Add(-24*time.Hour), now.Add(6*24*time.Hour)
+		mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
+			WithArgs(int64(421), string(Window7d), now).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
+			}).AddRow(int64(702), int64(421), string(Window7d), w7s, w7e, 200.0, string(CoverageVerified), "ev:w7"))
+		mock.ExpectQuery(`(?s)SELECT COALESCE\(SUM\(w\.amount\) FILTER`).
+			WithArgs(int64(421), int64(42), w7s, w7e).
+			WillReturnRows(sqlmock.NewRows([]string{"used", "complete"}).AddRow(10.0, true))
+
+		mock.ExpectExec(`UPDATE hosting\.card SET is_current=false WHERE user_id=\$1 AND is_current`).
+			WithArgs(int64(42)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`UPDATE hosting\.card SET is_current=true WHERE user_id=\$1 AND card_id=\$2 RETURNING card_id`).
+			WithArgs(int64(42), int64(421)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(421)))
+		mock.ExpectCommit()
+
+		frozen, adm, err := NewRuntime(db).SelectRequestAdmission(context.Background(), 42, now)
+		if err != nil {
+			t.Fatalf("SelectRequestAdmission: %v", err)
+		}
+		if !adm.Allowed || frozen.CardID() != 421 {
+			t.Fatalf("expected fallback admission on card 421, got frozen=%+v adm=%+v", frozen, adm)
+		}
+		if err := mock.ExpectationsWereMet(); err != nil {
+			t.Fatalf("sqlmock: %v", err)
+		}
+	})
 }
