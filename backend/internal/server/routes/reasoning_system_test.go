@@ -3,6 +3,8 @@
 package routes
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -117,7 +119,15 @@ func (p *reasoningSystemPort) Do(r *http.Request, proxy string, id int64, n int)
 		wire, err := io.ReadAll(r.Body)
 		require.NoError(p.t, err)
 		require.NoError(p.t, r.Body.Close())
-		p.specialtyBodies = append(p.specialtyBodies, string(wire))
+		decoded := wire
+		if strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip") {
+			gz, gzErr := gzip.NewReader(bytes.NewReader(wire))
+			require.NoError(p.t, gzErr)
+			decoded, err = io.ReadAll(gz)
+			require.NoError(p.t, err)
+			require.NoError(p.t, gz.Close())
+		}
+		p.specialtyBodies = append(p.specialtyBodies, string(decoded))
 		if r.URL.Host == "cloudcode-pa.googleapis.com" {
 			p.specialtyAccountIDs = append(p.specialtyAccountIDs, id)
 			p.lastURL = r.URL.String()
