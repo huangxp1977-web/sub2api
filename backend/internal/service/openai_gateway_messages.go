@@ -34,6 +34,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	if diagnosticRequestedReasoningEffortFromContext(ctx) == nil {
+		ctx = WithRawRequestedReasoningEffort(ctx, body)
+	}
+	if !IsRequestedReasoningEffortInspected(ctx) && RequestedReasoningEffortFromContext(ctx) == nil {
+		if effort := CanonicalRequestedReasoningEffort(body); effort != nil {
+			ctx = WithRequestedReasoningEffort(ctx, *effort)
+		}
+	}
 	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
 	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
 	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
@@ -82,6 +90,18 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return s.forwardAnthropicViaRawChatCompletions(ctx, c, account, body, defaultMappedModel)
 	}
 	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
+	originalBody := body
+	if IsCNProvider(account.Platform) {
+		policyBody, _, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, body)
+		if policyErr != nil {
+			if IsReasoningEffortPolicyDenied(policyErr) {
+				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
+				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			}
+			return nil, policyErr
+		}
+		body = policyBody
+	}
 
 	startTime := time.Now()
 
@@ -359,12 +379,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			}
 		}
 	}
-	if account.Platform == PlatformOpenAI {
-		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, responsesBody)
+	if account.Platform == PlatformOpenAI || IsCNProvider(account.Platform) {
+		policyBody, changed, policyErr := applyMessagesConvertedReasoningEffortPolicy(ctx, account, responsesBody, upstreamModel)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				MarkOpsClientBusinessLimited(c, OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			} else {
+				writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", policyErr.Error())
 			}
 			return nil, policyErr
 		}
@@ -592,7 +614,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
-			return s.ForwardAsAnthropic(markAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel)
+			return s.ForwardAsAnthropic(markAgentIdentityTaskRecoveryTried(ctx), c, account, originalBody, promptCacheKey, defaultMappedModel)
 		}
 		if previousResponseID != "" && (isOpenAICompatPreviousResponseNotFound(resp.StatusCode, upstreamMsg, respBody) || isOpenAICompatPreviousResponseUnsupported(resp.StatusCode, upstreamMsg, respBody)) {
 			if isOpenAICompatPreviousResponseUnsupported(resp.StatusCode, upstreamMsg, respBody) {
@@ -605,7 +627,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				zap.String("previous_response_id", truncateOpenAIWSLogValue(previousResponseID, openAIWSIDValueMaxLen)),
 				zap.String("upstream_model", upstreamModel),
 			)
-			return s.ForwardAsAnthropic(ctx, c, account, body, promptCacheKey, defaultMappedModel)
+			return s.ForwardAsAnthropic(ctx, c, account, originalBody, promptCacheKey, defaultMappedModel)
 		}
 		// Grok account-switched history often fails decrypt; strip encrypted
 		// reasoning once at the client-body level so failover accounts can accept
@@ -613,7 +635,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.Platform == PlatformGrok &&
 			isGrokInvalidEncryptedContentResponse(resp.StatusCode, respBody) &&
 			!grokEncryptedContentStripRetried(ctx) {
-			if strippedBody, ok := stripAnthropicThinkingSignatures(body); ok {
+			if strippedBody, ok := stripAnthropicThinkingSignatures(originalBody); ok {
 				logger.L().Info("openai messages: stripping thinking signatures for Grok failover retry",
 					zap.Int64("account_id", account.ID),
 				)
@@ -755,13 +777,9 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseWithLocal
 	requestID := resp.Header.Get("x-request-id")
 	useNativeMeter := len(nativeBudget) > 0 && nativeBudget[0]
 
-	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, err := s.readOpenAICompatBufferedTerminal(resp, c, account, "openai messages buffered", requestID, useNativeMeter)
+	finalResponse, usage, acc, prior, terminalEventType, terminalRawPayload, imageCounter, err := s.readOpenAICompatBufferedTerminalWithImages(resp, c, account, "openai messages buffered", requestID, useNativeMeter)
 	if err != nil {
-		var readErr *openAICompatBufferedReadError
-		if errors.As(err, &readErr) && readErr != nil {
-			return nil, readErr.cause
-		}
-		return nil, err
+		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err, upstreamModel)
 	}
 
 	if finalResponse == nil {
@@ -817,14 +835,20 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseWithLocal
 			return nil, fmt.Errorf("openai cyber_policy: %s", msg)
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
-		shouldFailover := openAIStreamFailedEventShouldFailover(payload, message)
-		if strings.TrimSpace(terminalEventType) == "error" {
-			shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
+		safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payload, originalModel, billingModel, upstreamModel)
+		shouldFailover := false
+		if !safeguardHit {
+			shouldFailover = openAIStreamFailedEventShouldFailover(payload, message)
+			if strings.TrimSpace(terminalEventType) == "error" {
+				shouldFailover = openAIStreamErrorEventShouldFailover(payload, message)
+			}
 		}
 		if shouldFailover {
 			return nil, s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payload, message, upstreamModel, resp.Header)
 		}
-		MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+		if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payload, nil, originalModel, billingModel, upstreamModel) {
+			MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payload, resp.Header.Get("x-request-id"))
+		}
 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 		// 使按错误码配置的透传规则可命中。
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
@@ -857,6 +881,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseWithLocal
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	MarkOpenAIResponsesStructRefusal(c, finalResponse, resp.Header.Get("x-request-id"))
 
 	signatureSource := ""
 	if account != nil && account.Platform == PlatformOpenAI {
@@ -885,6 +910,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponseWithLocal
 		Stream:                        false,
 		Duration:                      time.Since(startTime),
 	}
+	applyOpenAIImageOutputsToResult(result, imageCounter)
 	// Grok /v1/messages uses Responses upstream; count native search for surcharge.
 	if account != nil && account.IsGrok() && finalResponse != nil {
 		if body, err := json.Marshal(finalResponse); err == nil {
@@ -1025,20 +1051,21 @@ func (s *OpenAIGatewayService) sanitizeOpenAICompatClientErrorMessage(c *gin.Con
 	return clientMsg
 }
 
-func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
+func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalWithImages(
 	resp *http.Response,
 	c *gin.Context,
 	account *Account,
 	logPrefix string,
 	requestID string,
 	nativeBudget ...bool,
-) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, string, []byte, error) {
+) (*apicompat.ResponsesResponse, OpenAIUsage, *apicompat.BufferedResponseAccumulator, openAICompatPriorModelAudit, string, []byte, *openAIImageOutputCounter, error) {
 	acc := apicompat.NewBufferedResponseAccumulator()
 	acc.XAIServerSideSearch = account != nil && account.IsGrok()
 	outputSlots := &openAICompatOutputSlots{xaiServerSideSearch: acc.XAIServerSideSearch}
+	imageCounter := newOpenAIImageOutputCounter()
 	var usage OpenAIUsage
 	if resp == nil || resp.Body == nil {
-		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, errors.New("upstream response body is nil")
+		return nil, usage, acc, openAICompatPriorModelAudit{}, "", nil, imageCounter, errors.New("upstream response body is nil")
 	}
 	prior := newOpenAICompatPriorModelAudit(account)
 	useNativeMeter := len(nativeBudget) > 0 && nativeBudget[0]
@@ -1170,15 +1197,16 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				if frame, ok := parser.Finish(); ok {
 					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+					imageCounter.AddSSEData([]byte(payload))
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
 					if err := json.Unmarshal([]byte(payload), &event); err == nil {
 						if response := consume(&event, payload); response != nil {
-							return response, usage, acc, prior, event.Type, []byte(payload), nil
+							return response, usage, acc, prior, event.Type, []byte(payload), imageCounter, nil
 						}
 					}
 				}
-				return nil, usage, acc, prior, "", nil, nil
+				return nil, usage, acc, prior, "", nil, imageCounter, nil
 			}
 			resetTimeout()
 			if ev.err != nil {
@@ -1188,11 +1216,11 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 						zap.String("request_id", requestID),
 					)
 				}
-				return nil, usage, acc, prior, "", nil, &openAICompatBufferedReadError{cause: ev.err}
+				return nil, usage, acc, prior, "", nil, imageCounter, &openAICompatBufferedReadError{cause: ev.err}
 			}
 
 			if isOpenAICompatDoneSentinelLine(ev.line) {
-				return nil, usage, acc, prior, "", nil, nil
+				return nil, usage, acc, prior, "", nil, imageCounter, nil
 			}
 			frame, ok := parser.AddLine(ev.line)
 			if !ok {
@@ -1200,6 +1228,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			}
 			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
+			imageCounter.AddSSEData([]byte(payload))
 			outputSlots.Observe([]byte(payload))
 
 			var event apicompat.ResponsesStreamEvent
@@ -1211,7 +1240,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				continue
 			}
 			if response := consume(&event, payload); response != nil {
-				return response, usage, acc, prior, event.Type, []byte(payload), nil
+				return response, usage, acc, prior, event.Type, []byte(payload), imageCounter, nil
 			}
 
 		case <-timeoutCh:
@@ -1220,7 +1249,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				zap.String("request_id", requestID),
 				zap.Duration("interval", streamInterval),
 			)
-			return nil, usage, acc, prior, "", nil, fmt.Errorf("stream data interval timeout")
+			return nil, usage, acc, prior, "", nil, imageCounter, fmt.Errorf("stream data interval timeout")
 		}
 	}
 }
@@ -1293,6 +1322,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
 	}
+	imageCounter := newOpenAIImageOutputCounter()
 
 	// resultWithUsage builds the final result snapshot.
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -1315,6 +1345,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if searchCount > 0 {
 			out.SearchCount = searchCount
 		}
+		applyOpenAIImageOutputsToResult(out, imageCounter)
 		return out
 	}
 
@@ -1368,6 +1399,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			return false
 		}
 		observer.ObserveOpenAI([]byte(payload), event.Type)
+		imageCounter.AddSSEData([]byte(payload))
 		if opts.meteredUsage {
 			meteredInput = mergeGPTMessagesMeter(payload, &usage) || meteredInput
 		} else {
@@ -1404,7 +1436,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				streamNonFailoverErr = errors.New(msg)
 				return true
 			}
-			if eventType == "response.incomplete" {
+			if eventType == "response.incomplete" || IsOpenAIRefusalStreamEvent(eventType, []byte(payload)) {
 				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, []byte(payload), resp.Header.Get("x-request-id"))
 			}
 			// cyber_policy 致命不可重试：标记供 handler 事后记录；以 Anthropic SSE error 事件
@@ -1432,14 +1464,17 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					}
 					return true
 				}
-				MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				message := extractOpenAISSEErrorMessage(payloadBytes)
 				// Once Anthropic output has started, switching accounts would splice
 				// two model streams together. Surface a proper Anthropic error event
 				// instead of returning a failover error that the handler cannot retry.
-				shouldFailover := openAIStreamFailedEventShouldFailover(payloadBytes, message)
-				if isBareErrorEvent {
-					shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
+				safeguardHit := isClaudeSafeguardForAccount(account, http.StatusOK, payloadBytes, originalModel, billingModel, upstreamModel)
+				shouldFailover := false
+				if !safeguardHit {
+					shouldFailover = openAIStreamFailedEventShouldFailover(payloadBytes, message)
+					if isBareErrorEvent {
+						shouldFailover = openAIStreamErrorEventShouldFailover(payloadBytes, message)
+					}
 				}
 				clientCancelled := clientDisconnected || (c.Request != nil && c.Request.Context().Err() != nil)
 				if clientCancelled {
@@ -1449,6 +1484,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				if !clientOutputStarted && !clientCancelled && !hasMeteredUsage && shouldFailover {
 					streamFailoverErr = s.newOpenAIStreamFailoverErrorWithModel(c, account, false, requestID, payloadBytes, message, upstreamModel, resp.Header)
 					return true
+				}
+				if !MarkClaudeSafeguardErrorForAccount(c, account, http.StatusOK, payloadBytes, nil, originalModel, billingModel, upstreamModel) {
+					MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, payloadBytes, resp.Header.Get("x-request-id"))
 				}
 				s.handleOpenAIStreamTerminalAccountSideEffects(c, account, payloadBytes, message, resp.Header, upstreamModel)
 				errStatus, errType := http.StatusBadGateway, "api_error"
@@ -1570,6 +1608,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			)
 		}
 	}
+	finishReadErr := func(err error) (*OpenAIForwardResult, error) {
+		handleScanErr(err)
+		if !clientOutputStarted && !clientDisconnected && isOpenAIUpstreamStreamReadFailure(err, c.Request.Context()) {
+			return nil, s.newOpenAIStreamReadFailoverError(c, account, resp.Header, requestID, err, upstreamModel)
+		}
+		releaseHeld()
+		return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+	}
 	missingTerminalErr := func() (*OpenAIForwardResult, error) {
 		if !clientOutputStarted && c.Request.Context().Err() != nil {
 			clientDisconnected = true
@@ -1614,9 +1660,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			handleScanErr(err)
-			releaseHeld()
-			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+			return finishReadErr(err)
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
@@ -1696,9 +1740,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.err != nil {
-				handleScanErr(ev.err)
-				releaseHeld()
-				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.err)
+				return finishReadErr(ev.err)
 			}
 			lastDataAt = time.Now()
 			line := ev.line
