@@ -50,7 +50,7 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 			1, 3,
 		))
 
-	// ReadUserPortalCards for user 19 (2 active cards -> activeCount == 2, so no exclusive email query).
+	// ReadAdminPortalCards for user 19 (2 active bound cards).
 	emptyWin := func() *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
 			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
@@ -60,10 +60,15 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(19)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 		}).
-			AddRow(int64(104), int64(19), 1, "pro", eff, exp, "ev:c104", false).
-			AddRow(int64(105), int64(19), 2, "pro", eff, exp, "ev:c105", true))
+			AddRow(int64(104), int64(19), 1, "pro", eff, exp, "ev:c104", false, int64(501)).
+			AddRow(int64(105), int64(19), 2, "pro", eff, exp, "ev:c105", true, int64(502)))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		WithArgs(int64(19)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
+			AddRow(int64(501), "c104@example.com").
+			AddRow(int64(502), "c105@example.com"))
 	for _, cid := range []int64{104, 105} {
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 			WithArgs(cid, int64(19), eff, exp).
@@ -232,10 +237,10 @@ func TestAdminService_GetHostingUserDetail_ExcludesExpiredCards(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(19)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 		}).
-			AddRow(int64(104), int64(19), 1, "pro", effOld, expOld, "ev:c104", false).
-			AddRow(int64(105), int64(19), 2, "pro", effActive, expActive, "ev:c105", true))
+			AddRow(int64(104), int64(19), 1, "pro", effOld, expOld, "ev:c104", false, int64(501)).
+			AddRow(int64(105), int64(19), 2, "pro", effActive, expActive, "ev:c105", true, int64(502)))
 	emptyWin := func() *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
 			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
@@ -301,8 +306,8 @@ func TestAdminService_GetHostingUserDetail_ReturnsGroupSupplyAccountsCardsAndPen
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(19)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(105), int64(19), 1, "pro", eff, exp, "ev:c105", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(105), int64(19), 1, "pro", eff, exp, "ev:c105", true, int64(501)))
 	emptyWin := func() *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
 			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",

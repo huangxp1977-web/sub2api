@@ -90,12 +90,12 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(10)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(100), int64(10), 1, "pro", eff, exp, "ev:c100", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(100), int64(10), 1, "pro", eff, exp, "ev:c100", true, int64(501)))
 
-		mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 			WithArgs(int64(10)).
-			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("alice@example.com"))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(501), "alice@example.com"))
 
 		expectIdleCardQueries(mock, 100, 10)
 		mock.ExpectCommit()
@@ -112,7 +112,7 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		}
 	})
 
-	t.Run("two_active_cards_never_guess_email", func(t *testing.T) {
+	t.Run("two_active_cards_each_show_own_bound_masked_email", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
@@ -123,12 +123,17 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(11)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 			}).
-				AddRow(int64(101), int64(11), 1, "pro", eff, exp, "ev:c101", true).
-				AddRow(int64(102), int64(11), 2, "pro", eff, exp, "ev:c102", false))
+				AddRow(int64(101), int64(11), 1, "pro", eff, exp, "ev:c101", true, int64(601)).
+				AddRow(int64(102), int64(11), 2, "pro", eff, exp, "ev:c102", false, int64(602)))
 
-		// Must NOT even query exclusive Claude email when activeCount != 1.
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(11)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
+				AddRow(int64(601), "alpha@example.com").
+				AddRow(int64(602), "beta@example.com"))
+
 		expectIdleCardQueries(mock, 101, 11)
 		expectIdleCardQueries(mock, 102, 11)
 		mock.ExpectCommit()
@@ -137,15 +142,17 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReadUserPortalCards error: %v", err)
 		}
-		if len(cards) != 2 || cards[0].MaskedClaudeID != nil || cards[1].MaskedClaudeID != nil {
-			t.Fatalf("multi-card user must have nil MaskedClaudeID, got %+v", cards)
+		if len(cards) != 2 ||
+			cards[0].MaskedClaudeID == nil || *cards[0].MaskedClaudeID != "al***@example.com" ||
+			cards[1].MaskedClaudeID == nil || *cards[1].MaskedClaudeID != "be***@example.com" {
+			t.Fatalf("multi-card user must map each card to its bound account, got %+v", cards)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("sqlmock: %v", err)
 		}
 	})
 
-	t.Run("two_exclusive_claude_accounts_returns_nil", func(t *testing.T) {
+	t.Run("non_email_bound_account_name_yields_nil_masked_id", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
@@ -156,12 +163,12 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(12)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(103), int64(12), 1, "pro", eff, exp, "ev:c103", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(103), int64(12), 1, "pro", eff, exp, "ev:c103", true, int64(701)))
 
-		mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 			WithArgs(int64(12)).
-			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("a@example.com").AddRow("b@example.com"))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(701), "claude-seat-1"))
 
 		expectIdleCardQueries(mock, 103, 12)
 		mock.ExpectCommit()
@@ -171,14 +178,14 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 			t.Fatalf("ReadUserPortalCards error: %v", err)
 		}
 		if len(cards) != 1 || cards[0].MaskedClaudeID != nil {
-			t.Fatalf("multiple exclusive Claude accounts must yield nil MaskedClaudeID, got %+v", cards)
+			t.Fatalf("non-email account name must yield nil MaskedClaudeID, got %+v", cards)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("sqlmock: %v", err)
 		}
 	})
 
-	t.Run("zero_exclusive_claude_accounts_returns_nil", func(t *testing.T) {
+	t.Run("zero_active_claude_accounts_hides_card", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
@@ -189,22 +196,21 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(13)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(104), int64(13), 1, "pro", eff, exp, "ev:c104", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(104), int64(13), 1, "pro", eff, exp, "ev:c104", true, int64(801)))
 
-		mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 			WithArgs(int64(13)).
-			WillReturnRows(sqlmock.NewRows([]string{"email"}))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}))
 
-		expectIdleCardQueries(mock, 104, 13)
 		mock.ExpectCommit()
 
 		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 13, now)
 		if err != nil {
 			t.Fatalf("ReadUserPortalCards error: %v", err)
 		}
-		if len(cards) != 1 || cards[0].MaskedClaudeID != nil {
-			t.Fatalf("zero exclusive Claude accounts must yield nil MaskedClaudeID, got %+v", cards)
+		if len(cards) != 0 {
+			t.Fatalf("zero active Claude accounts must hide card, got %+v", cards)
 		}
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("sqlmock: %v", err)
@@ -227,12 +233,12 @@ func TestReadUserPortalCards_IncompleteCoverageNullsCumulativeAndWindow(t *testi
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(20)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(200), int64(20), 1, "max", eff, exp, "ev:c200", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(200), int64(20), 1, "max", eff, exp, "ev:c200", true, int64(2001)))
 
-	mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 		WithArgs(int64(20)).
-		WillReturnRows(sqlmock.NewRows([]string{"email"}))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(2001), "max@example.com"))
 
 	// Cumulative coverage incomplete -> must null CumulativeRequests and CumulativeActualCostUSD
 	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
@@ -305,12 +311,12 @@ func TestReadUserPortalCards_IdleReadyAndCompleteCumulative(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(30)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(300), int64(30), 1, "pro", eff, exp, "ev:c300", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(300), int64(30), 1, "pro", eff, exp, "ev:c300", true, int64(3001)))
 
-	mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 		WithArgs(int64(30)).
-		WillReturnRows(sqlmock.NewRows([]string{"email"}))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(3001), "idle@example.com"))
 
 	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 		WithArgs(int64(300), int64(30), eff, exp).
@@ -381,13 +387,12 @@ func TestReadUserPortalCards_UsesReadOnlySnapshotAndChecksGroupExclusivity(t *te
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(40)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(400), int64(40), 1, "pro", eff, exp, "ev:c400", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(400), int64(40), 1, "pro", eff, exp, "ev:c400", true, int64(4001)))
 
-	// Must verify both account_groups exclusivity AND user_allowed_groups exclusivity on g.id
-	mock.ExpectQuery(`(?s)FROM public\.groups g.*user_allowed_groups uag2 WHERE uag2\.group_id = g\.id\)\s*=\s*1`).
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 		WithArgs(int64(40)).
-		WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("solo@example.com"))
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(4001), "solo@example.com"))
 
 	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 		WithArgs(int64(400), int64(40), eff, exp).
@@ -455,16 +460,15 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(50)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 			}).
-				AddRow(int64(501), int64(50), 1, "pro", eff, expPast, "ev:c501", false).
-				AddRow(int64(502), int64(50), 2, "pro", eff, expExactNow, "ev:c502", false).
-				AddRow(int64(503), int64(50), 3, "pro", eff, expFuture, "ev:c503", true))
+				AddRow(int64(501), int64(50), 1, "pro", eff, expPast, "ev:c501", false, int64(5001)).
+				AddRow(int64(502), int64(50), 2, "pro", eff, expExactNow, "ev:c502", false, int64(5002)).
+				AddRow(int64(503), int64(50), 3, "pro", eff, expFuture, "ev:c503", true, int64(5003)))
 
-		// activeCount == 1 so exclusive Claude email is queried and populated.
-		mock.ExpectQuery(`(?s)FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 			WithArgs(int64(50)).
-			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("active@example.com"))
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(5003), "active@example.com"))
 
 		// Only the active card (card_id=503) should have cumulative & window queries executed.
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
@@ -519,10 +523,10 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(51)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 			}).
-				AddRow(int64(511), int64(51), 1, "pro", eff, expPast, "ev:c511", false).
-				AddRow(int64(512), int64(51), 2, "pro", eff, expExactNow, "ev:c512", true))
+				AddRow(int64(511), int64(51), 1, "pro", eff, expPast, "ev:c511", false, int64(5101)).
+				AddRow(int64(512), int64(51), 2, "pro", eff, expExactNow, "ev:c512", true, int64(5102)))
 		mock.ExpectCommit()
 
 		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 51, now)
@@ -551,10 +555,13 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(52)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 			}).
-				AddRow(int64(521), int64(52), 1, "pro", eff, expPast, "ev:c521", false).
-				AddRow(int64(522), int64(52), 2, "pro", eff, nil, "ev:c522", true))
+				AddRow(int64(521), int64(52), 1, "pro", eff, expPast, "ev:c521", false, int64(5201)).
+				AddRow(int64(522), int64(52), 2, "pro", eff, nil, "ev:c522", true, int64(5202)))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(52)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(5202), "pending@example.com"))
 		mock.ExpectCommit()
 
 		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 52, now)

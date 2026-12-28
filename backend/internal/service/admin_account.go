@@ -660,6 +660,9 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		if err := s.accountRepo.BindGroups(ctx, account.ID, groupIDs); err != nil {
 			return nil, err
 		}
+		if err := s.syncHostingCardsForAccount(ctx, account, groupIDs); err != nil {
+			logger.LegacyPrintf("service.admin", "sync hosting cards after create account %d failed: %v", account.ID, err)
+		}
 	}
 
 	AfterAccountCommit(ctx, func(_ context.Context) {
@@ -1108,6 +1111,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 	if input.GroupIDs != nil {
 		if err := s.accountRepo.BindGroups(ctx, account.ID, *input.GroupIDs); err != nil {
 			return nil, err
+		}
+		if err := s.syncHostingCardsForAccount(ctx, account, *input.GroupIDs); err != nil {
+			logger.LegacyPrintf("service.admin", "sync hosting cards after update account %d failed: %v", account.ID, err)
 		}
 	}
 

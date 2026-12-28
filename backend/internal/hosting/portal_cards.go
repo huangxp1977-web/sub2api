@@ -29,12 +29,14 @@ type PortalWindow struct {
 }
 
 // PortalCard is the strict customer-whitelist view of one hosting.card row.
-// It never exposes raw card_id, group_id, account_id, backup providers, or raw emails.
+// It never exposes raw card_id, group_id, account_id, or backup providers.
+// BoundAccountName is populated ONLY by ReadAdminPortalCards and is always nil on customer endpoints.
 type PortalCard struct {
 	ID                      string       `json:"id"`
 	Ordinal                 int          `json:"ordinal"`
 	Label                   string       `json:"label"`
 	MaskedClaudeID          *string      `json:"masked_claude_id"`
+	BoundAccountName        *string      `json:"bound_account_name,omitempty"`
 	PlanCode                *string      `json:"plan_code"`
 	EffectiveAt             string       `json:"effective_at"`
 	ExpiresAt               *string      `json:"expires_at"`
@@ -74,10 +76,20 @@ func MaskClaudeIdentifier(raw string) *string {
 }
 
 // ReadUserPortalCards builds the strictly read-only, whitelist-filtered card view
-// for the customer portal. It never writes to the database, never guesses a
-// masked Claude identifier across multiple active cards or multiple accounts,
-// and never presents incomplete coverage as 0% used or complete cumulative totals.
+// for the customer portal. It never writes to the database, hides cards whose
+// bound Claude account is deleted or removed from the user's active hosting group,
+// and never exposes raw bound_account_name.
 func (r *Runtime) ReadUserPortalCards(ctx context.Context, userID int64, now time.Time) ([]PortalCard, error) {
+	return r.readPortalCardsTx(ctx, userID, now, false)
+}
+
+// ReadAdminPortalCards builds the read-only hosting card view for admins,
+// including raw bound_account_name for each active bound Claude account.
+func (r *Runtime) ReadAdminPortalCards(ctx context.Context, userID int64, now time.Time) ([]PortalCard, error) {
+	return r.readPortalCardsTx(ctx, userID, now, true)
+}
+
+func (r *Runtime) readPortalCardsTx(ctx context.Context, userID int64, now time.Time, includeRawAccount bool) ([]PortalCard, error) {
 	if r == nil || r.qu == nil {
 		return nil, fmt.Errorf("hosting portal cards: runtime is not configured")
 	}
@@ -92,7 +104,7 @@ func (r *Runtime) ReadUserPortalCards(ctx context.Context, userID int64, now tim
 			return nil, fmt.Errorf("hosting portal cards: begin read-only snapshot: %w", err)
 		}
 		defer func() { _ = tx.Rollback() }()
-		out, err := NewRuntime(tx).readUserPortalCards(ctx, userID, now)
+		out, err := NewRuntime(tx).readUserPortalCards(ctx, userID, now, includeRawAccount)
 		if err != nil {
 			return nil, err
 		}
@@ -101,60 +113,64 @@ func (r *Runtime) ReadUserPortalCards(ctx context.Context, userID int64, now tim
 		}
 		return out, nil
 	}
-	return r.readUserPortalCards(ctx, userID, now)
+	return r.readUserPortalCards(ctx, userID, now, includeRawAccount)
 }
 
-func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now time.Time) ([]PortalCard, error) {
+func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now time.Time, includeRawAccount bool) ([]PortalCard, error) {
 	cards, err := r.ListCards(ctx, userID)
 	if err != nil {
 		return nil, err
 	}
 
-	activeCount := 0
+	nonExpired := make([]Card, 0, len(cards))
 	for _, c := range cards {
-		expired, pending := cardTerm(c, now)
-		if !expired && pending == "" {
-			activeCount++
+		expired, _ := cardTerm(c, now)
+		if !expired {
+			nonExpired = append(nonExpired, c)
 		}
 	}
-
-	var singleMaskedClaude *string
-	if activeCount == 1 {
-		email, err := r.singleExclusiveClaudeEmail(ctx, userID)
-		if err != nil {
-			return nil, err
-		}
-		singleMaskedClaude = MaskClaudeIdentifier(email)
+	if len(nonExpired) == 0 {
+		return []PortalCard{}, nil
 	}
 
-	out := make([]PortalCard, 0, activeCount)
-	for _, c := range cards {
-		expired, termPending := cardTerm(c, now)
-		if expired {
+	activeEmails, err := r.ActiveBoundAccountEmails(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]PortalCard, 0, len(nonExpired))
+	for _, c := range nonExpired {
+		if c.BoundAccountID == nil {
 			continue
 		}
+		email, ok := activeEmails[*c.BoundAccountID]
+		if !ok {
+			continue
+		}
+		expired, termPending := cardTerm(c, now)
 		active := termPending == ""
 
 		pc := PortalCard{
-			ID:          T3OpaqueCardID(c.CardID),
-			Ordinal:     c.Ordinal,
-			Label:       fmt.Sprintf("Claude 卡 %d", c.Ordinal),
-			PlanCode:    normalizePortalPlanCode(c.PlanCode),
-			EffectiveAt: c.EffectiveAt.UTC().Format(time.RFC3339),
-			Active:      active,
-			Expired:     expired,
-			IsCurrent:   c.IsCurrent,
-			FiveHour:    PortalWindow{Status: PortalWindowUnknown},
-			SevenDay:    PortalWindow{Status: PortalWindowUnknown},
-			HasPending:  termPending != "",
+			ID:             T3OpaqueCardID(c.CardID),
+			Ordinal:        c.Ordinal,
+			Label:          fmt.Sprintf("Claude 卡 %d", len(out)+1),
+			MaskedClaudeID: MaskClaudeIdentifier(email),
+			PlanCode:       normalizePortalPlanCode(c.PlanCode),
+			EffectiveAt:    c.EffectiveAt.UTC().Format(time.RFC3339),
+			Active:         active,
+			Expired:        expired,
+			IsCurrent:      c.IsCurrent,
+			FiveHour:       PortalWindow{Status: PortalWindowUnknown},
+			SevenDay:       PortalWindow{Status: PortalWindowUnknown},
+			HasPending:     termPending != "",
+		}
+		if includeRawAccount && email != "" {
+			raw := email
+			pc.BoundAccountName = &raw
 		}
 		if c.ExpiresAt != nil {
 			expStr := c.ExpiresAt.UTC().Format(time.RFC3339)
 			pc.ExpiresAt = &expStr
-		}
-		if active && singleMaskedClaude != nil {
-			m := *singleMaskedClaude
-			pc.MaskedClaudeID = &m
 		}
 
 		if c.ExpiresAt != nil && !now.Before(c.EffectiveAt) {
@@ -206,8 +222,19 @@ func normalizePortalPlanCode(raw *string) *string {
 	return &trimmed
 }
 
-func (r *Runtime) singleExclusiveClaudeEmail(ctx context.Context, userID int64) (string, error) {
-	rows, err := r.qu.QueryContext(ctx, `SELECT COALESCE(NULLIF(a.credentials->>'email_address',''), NULLIF(a.extra->>'email_address',''), '')
+// ActiveBoundAccountEmails returns a map of account_id -> email/name for all
+// active, non-deleted native Claude accounts currently assigned to the user's
+// active hosting group(s). Prefers an email-shaped a.name, falling back to
+// credentials/extra email_address before a non-email a.name.
+func (r *Runtime) ActiveBoundAccountEmails(ctx context.Context, userID int64) (map[int64]string, error) {
+	rows, err := r.qu.QueryContext(ctx, `SELECT DISTINCT a.id,
+		COALESCE(
+			CASE WHEN position('@' in COALESCE(a.name,'')) > 1 THEN a.name END,
+			NULLIF(a.credentials->>'email_address',''),
+			NULLIF(a.extra->>'email_address',''),
+			NULLIF(a.name,''),
+			''
+		)
 		FROM public.groups g
 		JOIN public.user_allowed_groups uag ON uag.group_id = g.id AND uag.user_id = $1
 		JOIN public.account_groups ag ON ag.group_id = g.id
@@ -217,30 +244,25 @@ func (r *Runtime) singleExclusiveClaudeEmail(ctx context.Context, userID int64) 
 			AND g.deleted_at IS NULL
 			AND a.deleted_at IS NULL
 			AND a.platform = 'anthropic'
-			AND a.type IN ('oauth', 'setup-token')
-			AND (SELECT COUNT(*) FROM public.account_groups ag2 WHERE ag2.account_id = a.id) = 1
-			AND (SELECT COUNT(*) FROM public.user_allowed_groups uag2 WHERE uag2.group_id = g.id) = 1
-		LIMIT 2`, userID)
+			AND a.type IN ('oauth', 'setup-token')`, userID)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer rows.Close()
 
-	var emails []string
+	out := make(map[int64]string)
 	for rows.Next() {
+		var id int64
 		var email string
-		if err := rows.Scan(&email); err != nil {
-			return "", err
+		if err := rows.Scan(&id, &email); err != nil {
+			return nil, err
 		}
-		emails = append(emails, email)
+		out[id] = strings.TrimSpace(email)
 	}
 	if err := rows.Err(); err != nil {
-		return "", err
+		return nil, err
 	}
-	if len(emails) != 1 {
-		return "", nil
-	}
-	return strings.TrimSpace(emails[0]), nil
+	return out, nil
 }
 
 func (r *Runtime) cardCumulativeEvidence(ctx context.Context, card Card) (int64, float64, bool, error) {
@@ -271,6 +293,9 @@ func (r *Runtime) portalWindowState(ctx context.Context, card Card, kind WindowK
 		}
 		used := st.UsedUSD
 		capUSD := *st.CapacityUSD
+		if used > capUSD {
+			used = capUSD
+		}
 		pct := t3UsedPercent(used, capUSD)
 		starts := st.StartsAt.UTC().Format(time.RFC3339)
 		pw := PortalWindow{

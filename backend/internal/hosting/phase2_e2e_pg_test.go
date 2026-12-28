@@ -189,6 +189,7 @@ CREATE TABLE IF NOT EXISTS hosting.card (
 	expires_at TIMESTAMPTZ,
 	evidence_ref TEXT NOT NULL,
 	is_current BOOLEAN NOT NULL DEFAULT FALSE,
+	bound_account_id BIGINT,
 	UNIQUE (user_id, ordinal),
 	CHECK (expires_at IS NULL OR expires_at > effective_at)
 );

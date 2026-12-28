@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"html"
@@ -23,6 +24,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/typesafe"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/xai"
+	"github.com/lib/pq"
 )
 
 // Group management implementations
@@ -49,22 +51,37 @@ func (s *adminServiceImpl) ListGroups(ctx context.Context, page, pageSize int, p
 	if err != nil {
 		return nil, 0, err
 	}
+	s.hydrateHostingGroupUsers(ctx, groups)
 	return groups, result.Total, nil
 }
 
 func (s *adminServiceImpl) GetAllGroups(ctx context.Context) ([]Group, error) {
-	return s.groupRepo.ListActive(ctx)
+	groups, err := s.groupRepo.ListActive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateHostingGroupUsers(ctx, groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetAllGroupsByPlatform(ctx context.Context, platform string) ([]Group, error) {
-	return s.groupRepo.ListActiveByPlatform(ctx, platform)
+	groups, err := s.groupRepo.ListActiveByPlatform(ctx, platform)
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateHostingGroupUsers(ctx, groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetAllGroupsIncludingInactive(ctx context.Context) ([]Group, error) {
 	// ListWithFilters with empty status = no status filter, so active + disabled groups are returned.
 	// PageSize 10000 is intentionally large; group count is O(dozens) in practice.
 	groups, _, err := s.groupRepo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10000}, "", "", "", nil)
-	return groups, err
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateHostingGroupUsers(ctx, groups)
+	return groups, nil
 }
 
 func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, error) {
@@ -75,7 +92,118 @@ func (s *adminServiceImpl) GetGroup(ctx context.Context, id int64) (*Group, erro
 	if err := s.validateSimpleModeGroupAccess(group); err != nil {
 		return nil, err
 	}
+	if group != nil && group.IsHostingType() {
+		slice := []Group{*group}
+		s.hydrateHostingGroupUsers(ctx, slice)
+		group.HostingUserID = slice[0].HostingUserID
+		group.HostingUserEmail = slice[0].HostingUserEmail
+	}
 	return group, nil
+}
+
+func (s *adminServiceImpl) validateHostingGroupUser(ctx context.Context, excludeGroupID, userID int64) (string, error) {
+	if s.primaryDB == nil {
+		return "", nil
+	}
+	var email string
+	if err := s.primaryDB.QueryRowContext(ctx,
+		`SELECT email FROM public.users WHERE id = $1 AND deleted_at IS NULL`,
+		userID,
+	).Scan(&email); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", ErrUserNotFound
+		}
+		return "", fmt.Errorf("load hosting user %d: %w", userID, err)
+	}
+	var hasOther bool
+	if err := s.primaryDB.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM public.user_allowed_groups uag
+			JOIN public.groups g ON g.id = uag.group_id
+			WHERE uag.user_id = $1
+				AND uag.group_id <> $2
+				AND g.deleted_at IS NULL
+				AND g.status = $3
+				AND g.subscription_type = $4
+		)`, userID, excludeGroupID, StatusActive, SubscriptionTypeHosting).Scan(&hasOther); err != nil {
+		return "", fmt.Errorf("check hosting group limit for user %d: %w", userID, err)
+	}
+	if hasOther {
+		return "", infraerrors.Conflict("USER_HOSTING_GROUP_LIMIT_EXCEEDED", "user already has another active hosting group")
+	}
+	return email, nil
+}
+
+func (s *adminServiceImpl) bindHostingGroupUser(ctx context.Context, groupID, userID int64) error {
+	if s.primaryDB == nil {
+		return nil
+	}
+	if _, err := s.primaryDB.ExecContext(ctx,
+		`DELETE FROM public.user_allowed_groups WHERE group_id = $1 AND user_id <> $2`,
+		groupID, userID,
+	); err != nil {
+		return fmt.Errorf("clear previous hosting group owner: %w", err)
+	}
+	if _, err := s.primaryDB.ExecContext(ctx,
+		`INSERT INTO public.user_allowed_groups (user_id, group_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
+		userID, groupID,
+	); err != nil {
+		return fmt.Errorf("bind hosting group owner: %w", err)
+	}
+	return nil
+}
+
+func (s *adminServiceImpl) hydrateHostingGroupUsers(ctx context.Context, groups []Group) {
+	if s.primaryDB == nil || len(groups) == 0 {
+		return
+	}
+	hostingIDs := make([]int64, 0)
+	for i := range groups {
+		if groups[i].IsHostingType() {
+			hostingIDs = append(hostingIDs, groups[i].ID)
+		}
+	}
+	if len(hostingIDs) == 0 {
+		return
+	}
+	rows, err := s.primaryDB.QueryContext(ctx, `
+		SELECT uag.group_id, uag.user_id, u.email
+		FROM public.user_allowed_groups uag
+		JOIN public.users u ON u.id = uag.user_id AND u.deleted_at IS NULL
+		WHERE uag.group_id = ANY($1)
+		ORDER BY uag.user_id ASC`, pq.Array(hostingIDs))
+	if err != nil {
+		logger.LegacyPrintf("service.admin", "hydrate hosting group users query failed: %v", err)
+		return
+	}
+	defer rows.Close()
+	type owner struct {
+		uid   int64
+		email string
+	}
+	owners := make(map[int64]owner, len(hostingIDs))
+	for rows.Next() {
+		var gid, uid int64
+		var email string
+		if err := rows.Scan(&gid, &uid, &email); err != nil {
+			logger.LegacyPrintf("service.admin", "hydrate hosting group users scan failed: %v", err)
+			continue
+		}
+		if _, exists := owners[gid]; !exists {
+			owners[gid] = owner{uid: uid, email: email}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		logger.LegacyPrintf("service.admin", "hydrate hosting group users iterate failed: %v", err)
+	}
+	for i := range groups {
+		if o, ok := owners[groups[i].ID]; ok {
+			uid := o.uid
+			email := o.email
+			groups[i].HostingUserID = &uid
+			groups[i].HostingUserEmail = &email
+		}
+	}
 }
 
 func (s *adminServiceImpl) validateSimpleModeGroupAccess(group *Group) error {
@@ -496,9 +624,20 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 	weeklyLimit := normalizeLimit(input.WeeklyLimitUSD)
 	monthlyLimit := normalizeLimit(input.MonthlyLimitUSD)
 	fallbackGroupID := input.FallbackGroupID
+	var validatedHostingUserEmail string
 	if subscriptionType == SubscriptionTypeHosting {
 		if platform != PlatformAnthropic {
 			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
+		}
+		if input.HostingUserID != nil {
+			if *input.HostingUserID <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+			}
+			var valErr error
+			validatedHostingUserEmail, valErr = s.validateHostingGroupUser(ctx, 0, *input.HostingUserID)
+			if valErr != nil {
+				return nil, valErr
+			}
 		}
 		if fallbackGroupID != nil && *fallbackGroupID > 0 {
 			return nil, infraerrors.BadRequest("FALLBACK_GROUP_UNSUPPORTED", "hosting groups cannot set fallback group")
@@ -737,6 +876,24 @@ func (s *adminServiceImpl) CreateGroup(ctx context.Context, input *CreateGroupIn
 		group.AccountCount = int64(len(accountIDsToCopy))
 	}
 
+	if group.IsHostingType() && input.HostingUserID != nil && *input.HostingUserID > 0 {
+		if err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID); err != nil {
+			return nil, err
+		}
+		uid := *input.HostingUserID
+		group.HostingUserID = &uid
+		if validatedHostingUserEmail != "" {
+			group.HostingUserEmail = &validatedHostingUserEmail
+		}
+	}
+	if group.IsHostingType() && len(accountIDsToCopy) > 0 && s.accountRepo != nil {
+		for _, accID := range accountIDsToCopy {
+			if acc, getErr := s.accountRepo.GetByID(ctx, accID); getErr == nil && acc != nil {
+				_ = s.syncHostingCardsForAccount(ctx, acc, []int64{group.ID})
+			}
+		}
+	}
+
 	return group, nil
 }
 
@@ -914,9 +1071,20 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 	if input.MonthlyLimitUSD != nil {
 		group.MonthlyLimitUSD = normalizeLimit(input.MonthlyLimitUSD)
 	}
+	var validatedHostingUserEmail string
 	if group.IsHostingType() {
 		if group.Platform != PlatformAnthropic {
 			return nil, infraerrors.BadRequest("HOSTING_GROUP_PLATFORM_INVALID", "hosting groups only support anthropic platform")
+		}
+		if input.HostingUserID != nil {
+			if *input.HostingUserID <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_HOSTING_USER_ID", "hosting_user_id must be positive")
+			}
+			var valErr error
+			validatedHostingUserEmail, valErr = s.validateHostingGroupUser(ctx, group.ID, *input.HostingUserID)
+			if valErr != nil {
+				return nil, valErr
+			}
 		}
 		group.IsExclusive = true
 		group.DailyLimitUSD = nil
@@ -1254,6 +1422,32 @@ func (s *adminServiceImpl) UpdateGroup(ctx context.Context, id int64, input *Upd
 		if len(accountIDsToCopy) > 0 {
 			if err := s.groupRepo.BindAccountsToGroup(ctx, id, accountIDsToCopy); err != nil {
 				return nil, fmt.Errorf("failed to bind accounts to group: %w", err)
+			}
+		}
+	}
+
+	if group.IsHostingType() && input.HostingUserID != nil && *input.HostingUserID > 0 {
+		if err := s.bindHostingGroupUser(ctx, group.ID, *input.HostingUserID); err != nil {
+			return nil, err
+		}
+		uid := *input.HostingUserID
+		group.HostingUserID = &uid
+		if validatedHostingUserEmail != "" {
+			group.HostingUserEmail = &validatedHostingUserEmail
+		}
+		if s.authCacheInvalidator != nil {
+			s.authCacheInvalidator.InvalidateAuthCacheByGroupID(ctx, group.ID)
+		}
+	} else if group.IsHostingType() {
+		slice := []Group{*group}
+		s.hydrateHostingGroupUsers(ctx, slice)
+		group.HostingUserID = slice[0].HostingUserID
+		group.HostingUserEmail = slice[0].HostingUserEmail
+	}
+	if group.IsHostingType() && len(accountIDsToCopy) > 0 && s.accountRepo != nil {
+		for _, accID := range accountIDsToCopy {
+			if acc, getErr := s.accountRepo.GetByID(ctx, accID); getErr == nil && acc != nil {
+				_ = s.syncHostingCardsForAccount(ctx, acc, []int64{group.ID})
 			}
 		}
 	}

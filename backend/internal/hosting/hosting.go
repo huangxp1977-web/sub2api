@@ -55,14 +55,15 @@ const billingTypeHosting = 2
 
 // Card is the customer-card entity row.
 type Card struct {
-	CardID      int64      `json:"card_id"`
-	UserID      int64      `json:"user_id"`
-	Ordinal     int        `json:"ordinal"`
-	PlanCode    *string    `json:"plan_code,omitempty"`
-	EffectiveAt time.Time  `json:"effective_at"`
-	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
-	EvidenceRef string     `json:"evidence_ref"`
-	IsCurrent   bool       `json:"is_current"`
+	CardID         int64      `json:"card_id"`
+	UserID         int64      `json:"user_id"`
+	Ordinal        int        `json:"ordinal"`
+	PlanCode       *string    `json:"plan_code,omitempty"`
+	EffectiveAt    time.Time  `json:"effective_at"`
+	ExpiresAt      *time.Time `json:"expires_at,omitempty"`
+	EvidenceRef    string     `json:"evidence_ref"`
+	IsCurrent      bool       `json:"is_current"`
+	BoundAccountID *int64     `json:"bound_account_id,omitempty"`
 }
 
 // CardWindow is one 5h or 7d window row.

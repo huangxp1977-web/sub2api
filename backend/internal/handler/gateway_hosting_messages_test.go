@@ -173,8 +173,11 @@ func mockSelectRequestAdmissionDB(t *testing.T, userID, cardID int64, used5h, ca
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(userID))
 	mock.ExpectQuery(`FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal FOR SHARE`).
 		WithArgs(userID).
-		WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current"}).
-			AddRow(cardID, userID, 1, plan, eff, exp, "ev-card", true))
+		WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}).
+			AddRow(cardID, userID, 1, plan, eff, exp, "ev-card", true, int64(501)))
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		WithArgs(userID).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(501), "c@example.com"))
 
 	// 5h window
 	mock.ExpectQuery(`FROM hosting\.card_window`).

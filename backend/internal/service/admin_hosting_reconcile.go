@@ -85,6 +85,7 @@ WITH hosting_tenants AS (
 					WHERE c.user_id = u.id
 						AND c.expires_at IS NOT NULL
 						AND c.expires_at > NOW()
+						AND c.bound_account_id IS NOT NULL
 				)
 			)
 			OR (
@@ -267,12 +268,18 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 			if items[i].CardCount <= 0 {
 				continue
 			}
-			cards, err := s.hostingRuntime.ReadUserPortalCards(ctx, items[i].UserID, now)
+			cards, err := s.hostingRuntime.ReadAdminPortalCards(ctx, items[i].UserID, now)
 			if err != nil {
 				return nil, fmt.Errorf("read hosting overview portal cards for user %d: %w", items[i].UserID, err)
 			}
 			if cards != nil {
 				items[i].Cards = cards
+				items[i].CardCount = len(cards)
+				if len(cards) == 0 {
+					items[i].CurrentCardID = nil
+					items[i].CurrentCardOrdinal = nil
+					items[i].CurrentCardExpiresAt = nil
+				}
 			}
 		}
 	}

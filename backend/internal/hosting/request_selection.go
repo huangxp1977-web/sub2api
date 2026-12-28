@@ -73,8 +73,32 @@ func selectRequestAdmission(ctx context.Context, db requestAdmissionDB, userID i
 	}
 
 	reader := NewRuntime(tx)
+	activeEmails, err := reader.ActiveBoundAccountEmails(ctx, lockedID)
+	if err != nil {
+		return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: load active bound accounts: %w", err)
+	}
+	ordered := make([]Card, 0, len(cards))
+	ordered = append(ordered, cards[start:]...)
+	if start > 0 {
+		cur := cards[start]
+		curActive := cur.BoundAccountID != nil
+		if curActive {
+			_, curActive = activeEmails[*cur.BoundAccountID]
+		}
+		// If the is_current card's bound account was deleted/moved, fall back to
+		// earlier active bound cards rather than failing with BlockCardNotFound.
+		if !curActive {
+			ordered = append(ordered, cards[:start]...)
+		}
+	}
 	decision := Admission{Blocked: []BlockReason{BlockCardNotFound}}
-	for _, card := range cards[start:] {
+	for _, card := range ordered {
+		if card.BoundAccountID == nil {
+			continue
+		}
+		if _, ok := activeEmails[*card.BoundAccountID]; !ok {
+			continue
+		}
 		decision, err = reader.checkCardAdmission(ctx, card, now)
 		if err != nil {
 			return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: check request selection card: %w", err)

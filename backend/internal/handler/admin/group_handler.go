@@ -193,6 +193,7 @@ type CreateGroupRequest struct {
 	IsExclusive               bool                          `json:"is_exclusive"`
 	PortalKeyHidden           bool                          `json:"portal_key_hidden"`
 	SubscriptionType          string                        `json:"subscription_type" binding:"omitempty,oneof=standard subscription hosting"`
+	HostingUserID             *int64                        `json:"hosting_user_id"`
 	DailyLimitUSD             optionalLimitField            `json:"daily_limit_usd"`
 	WeeklyLimitUSD            optionalLimitField            `json:"weekly_limit_usd"`
 	MonthlyLimitUSD           optionalLimitField            `json:"monthly_limit_usd"`
@@ -273,6 +274,7 @@ type UpdateGroupRequest struct {
 	PortalKeyHidden           *bool                          `json:"portal_key_hidden"`
 	Status                    string                         `json:"status" binding:"omitempty,oneof=active inactive"`
 	SubscriptionType          string                         `json:"subscription_type" binding:"omitempty,oneof=standard subscription hosting"`
+	HostingUserID             *int64                         `json:"hosting_user_id"`
 	DailyLimitUSD             optionalLimitField             `json:"daily_limit_usd"`
 	WeeklyLimitUSD            optionalLimitField             `json:"weekly_limit_usd"`
 	MonthlyLimitUSD           optionalLimitField             `json:"monthly_limit_usd"`
@@ -683,6 +685,7 @@ func (h *GroupHandler) Create(c *gin.Context) {
 		IsExclusive:                     req.IsExclusive,
 		PortalKeyHidden:                 req.PortalKeyHidden,
 		SubscriptionType:                req.SubscriptionType,
+		HostingUserID:                   req.HostingUserID,
 		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),
@@ -834,6 +837,7 @@ func (h *GroupHandler) Update(c *gin.Context) {
 		PortalKeyHidden:                 req.PortalKeyHidden,
 		Status:                          req.Status,
 		SubscriptionType:                req.SubscriptionType,
+		HostingUserID:                   req.HostingUserID,
 		DailyLimitUSD:                   req.DailyLimitUSD.ToServiceInput(),
 		WeeklyLimitUSD:                  req.WeeklyLimitUSD.ToServiceInput(),
 		MonthlyLimitUSD:                 req.MonthlyLimitUSD.ToServiceInput(),

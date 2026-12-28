@@ -117,8 +117,8 @@ func TestCheckCardAdmission_DemandDrivenVirtualWindowWhenIdle(t *testing.T) {
 
 	cardRows := func(plan any) *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, plan, eff, exp, "ev:card:100", true)
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, plan, eff, exp, "ev:card:100", true, int64(500))
 	}
 	emptyWindowRows := func() *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
@@ -395,8 +395,8 @@ func TestRecordSettledUsage_PureHostingNullSubscriptionIDAndCrossExpiryUsageAt(t
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND card_id=\$2 FOR NO KEY UPDATE`).
 			WithArgs(int64(10), int64(100)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(100), int64(10), 1, nil, eff, exp, "ev:card:100", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(100), int64(10), 1, nil, eff, exp, "ev:card:100", true, int64(500)))
 		// First read: no existing attribution.
 		mock.ExpectQuery(`SELECT status, card_id, pending_reason, assigned_at FROM hosting\.usage_attribution`).
 			WithArgs(int64(5001)).
@@ -511,7 +511,7 @@ func TestAuditHostingData_UsageAtCrossExpiryAndOutOfTerm(t *testing.T) {
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
 		auditCardRows().
-			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true),
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true, nil),
 	)
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(auditWindowRows())
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
@@ -575,8 +575,8 @@ func TestRecordSettledUsage_OutOfOrderIdleWindowAlignsToWinner(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND card_id=\$2 FOR NO KEY UPDATE`).
 		WithArgs(int64(10), int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true, int64(500)))
 	mock.ExpectQuery(`SELECT status, card_id, pending_reason, assigned_at FROM hosting\.usage_attribution`).
 		WithArgs(int64(6001)).
 		WillReturnError(sql.ErrNoRows)
@@ -662,8 +662,8 @@ func TestRecordSettledUsage_UnresolvableOverlapWritesPendingNotAssigned(t *testi
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND card_id=\$2 FOR NO KEY UPDATE`).
 		WithArgs(int64(10), int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true, int64(500)))
 	mock.ExpectQuery(`SELECT status, card_id, pending_reason, assigned_at FROM hosting\.usage_attribution`).
 		WithArgs(int64(6011)).
 		WillReturnError(sql.ErrNoRows)
@@ -724,8 +724,8 @@ func TestCheckCardAdmission_DetectsUncoveredAssignedRowEvenAfterWindowClosed(t *
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 		WithArgs(int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true, int64(500)))
 
 	emptyWin := func() *sqlmock.Rows {
 		return sqlmock.NewRows([]string{
@@ -802,8 +802,8 @@ func TestRecoverSettledUsage_PureHostingCrossExpirySetsUsageAt(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND card_id=\$2 FOR NO KEY UPDATE`).
 		WithArgs(int64(10), int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true, int64(500)))
 	// Must write usage_at = frozen.AdmittedAt() on promotion for pure hosting!
 	mock.ExpectQuery(`(?s)UPDATE hosting\.usage_attribution\s+SET status='assigned', card_id=\$4, pending_reason=NULL, assigned_at=transaction_timestamp\(\), usage_at=\$5`).
 		WithArgs(int64(7001), recordIntentReason, evidence, int64(100), admittedAt).
@@ -816,8 +816,8 @@ func TestRecoverSettledUsage_PureHostingCrossExpirySetsUsageAt(t *testing.T) {
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card\s+WHERE user_id=\$1 AND card_id=\$2 FOR NO KEY UPDATE`).
 		WithArgs(int64(10), int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
-			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true))
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(100), int64(10), 1, "default", eff, exp, "ev:card:100", true, int64(500)))
 	mock.ExpectQuery(`SELECT status, card_id, pending_reason, assigned_at FROM hosting\.usage_attribution`).
 		WithArgs(int64(7001)).
 		WillReturnRows(sqlmock.NewRows([]string{"status", "card_id", "pending_reason", "assigned_at"}).

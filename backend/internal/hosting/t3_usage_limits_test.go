@@ -66,16 +66,22 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 	}
 
 	cards := sqlmock.NewRows([]string{
-		"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+		"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 	}).
-		AddRow(int64(101), int64(77), 1, "pro", eff, expPast, "ev:c1", false).
-		AddRow(int64(102), int64(77), 2, "pro", eff, expFuture, "ev:c2", true).
-		AddRow(int64(103), int64(77), 3, nil, eff, expFuture, "ev:c3", false).
-		AddRow(int64(104), int64(77), 4, "pro", effFuture, expFarFuture, "ev:c4", false)
+		AddRow(int64(101), int64(77), 1, "pro", eff, expPast, "ev:c1", false, int64(7701)).
+		AddRow(int64(102), int64(77), 2, "pro", eff, expFuture, "ev:c2", true, int64(7702)).
+		AddRow(int64(103), int64(77), 3, nil, eff, expFuture, "ev:c3", false, int64(7703)).
+		AddRow(int64(104), int64(77), 4, "pro", effFuture, expFarFuture, "ev:c4", false, int64(7704))
 
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 		WithArgs(int64(77)).
 		WillReturnRows(cards)
+
+	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+		WithArgs(int64(77)).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
+			AddRow(int64(7702), "c2@example.com").
+			AddRow(int64(7703), "c3@example.com"))
 
 	// Card 102 (ordinal=2): active verified 5h and 7d windows.
 	win5hStart := now.Add(-3 * time.Hour)
@@ -132,8 +138,8 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 		t.Fatalf("len(accounts) = %d, want 2: %+v", len(got), got)
 	}
 
-	// Card 2
-	if got[0].ID != T3OpaqueCardID(102) || got[0].Label != "Claude 卡 2" {
+	// Card 2 (visible #1)
+	if got[0].ID != T3OpaqueCardID(102) || got[0].Label != "Claude 卡 1" {
 		t.Fatalf("account[0] = %+v", got[0])
 	}
 	if len(got[0].Windows) != 2 {
@@ -148,8 +154,8 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 		t.Fatalf("unexpected 7d window: %+v", w7)
 	}
 
-	// Card 3 (idle 1A)
-	if got[1].ID != T3OpaqueCardID(103) || got[1].Label != "Claude 卡 3" {
+	// Card 3 (idle 1A, visible #2)
+	if got[1].ID != T3OpaqueCardID(103) || got[1].Label != "Claude 卡 2" {
 		t.Fatalf("account[1] = %+v", got[1])
 	}
 	if len(got[1].Windows) != 2 {
@@ -188,8 +194,12 @@ func TestReadUserT3UsageLimits_PartialWindowClampingAndEmptySlice(t *testing.T) 
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(88)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(301), int64(88), 1, "pro", eff, exp, "ev:c301", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(301), int64(88), 1, "pro", eff, exp, "ev:c301", true, int64(8801)))
+
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(88)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(8801), "p88@example.com"))
 
 		// 5h verified over-capacity: 37.50 / 30.00 -> clamped to 100.
 		w5s, w5e := now.Add(-time.Hour), now.Add(4*time.Hour)
@@ -239,8 +249,12 @@ func TestReadUserT3UsageLimits_PartialWindowClampingAndEmptySlice(t *testing.T) 
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(89)).
 			WillReturnRows(sqlmock.NewRows([]string{
-				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
-			}).AddRow(int64(302), int64(89), 1, "pro", eff, exp, "ev:c302", true))
+				"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+			}).AddRow(int64(302), int64(89), 1, "pro", eff, exp, "ev:c302", true, int64(8901)))
+
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(89)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(8901), "p89@example.com"))
 
 		// 5h unverified
 		w5s, w5e := now.Add(-time.Hour), now.Add(4*time.Hour)

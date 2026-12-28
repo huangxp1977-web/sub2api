@@ -13,7 +13,7 @@ import (
 
 func auditCardRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{
-		"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current",
+		"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
 	})
 }
 
@@ -46,9 +46,9 @@ func TestAuditHostingData_FlagsTermPlanWindowAndAttributionIssues(t *testing.T) 
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
 		auditCardRows().
-			AddRow(int64(1), int64(10), 1, "default", decStart, nil, "ev:card:1", true).
-			AddRow(int64(2), int64(10), 2, nil, decStart, thirtyDaysLater, "ev:card:2", true).
-			AddRow(int64(3), int64(20), 1, "   ", novStart, novEnd, "ev:card:3", false),
+			AddRow(int64(1), int64(10), 1, "default", decStart, nil, "ev:card:1", true, nil).
+			AddRow(int64(2), int64(10), 2, nil, decStart, thirtyDaysLater, "ev:card:2", true, nil).
+			AddRow(int64(3), int64(20), 1, "   ", novStart, novEnd, "ev:card:3", false, nil),
 	)
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(
@@ -204,8 +204,8 @@ func TestAuditHostingData_CleanDatasetProducesZeroBlockingErrorsAndAccurateActua
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
 		auditCardRows().
-			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true).
-			AddRow(int64(2), int64(20), 1, "claude-max", c2Eff, c2Exp, "ev:card:2", true),
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true, nil).
+			AddRow(int64(2), int64(20), 1, "claude-max", c2Eff, c2Exp, "ev:card:2", true, nil),
 	)
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(
@@ -305,7 +305,7 @@ func TestAuditHostingData_ValidLateSettledEvidencePassesAndCountsInSummary(t *te
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
 		auditCardRows().
-			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true),
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true, nil),
 	)
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(
 		auditWindowRows().
@@ -359,7 +359,7 @@ func TestAuditHostingData_InvalidLateSettledEvidenceFlaggedOutsideCardTerm(t *te
 
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnRows(
 		auditCardRows().
-			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true),
+			AddRow(int64(1), int64(10), 1, "default", c1Eff, c1Exp, "ev:card:1", true, nil),
 	)
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card_window\b`).WillReturnRows(auditWindowRows())
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.usage_attribution\b.*LEFT\s+JOIN\s+public\.usage_logs\b`).WillReturnRows(
