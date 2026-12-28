@@ -1483,11 +1483,6 @@ func (h *GatewayHandler) Messages(c *gin.Context) {
 					fs.FailedAccountIDs[account.ID] = struct{}{}
 					continue
 				}
-				if fieldErr := service.ValidateOrdinaryAnthropicMessagesFields(attemptBody); fieldErr != nil {
-					releaseUnsent()
-					h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", fieldErr.Error(), streamStarted)
-					return
-				}
 				ordinaryOpenAIUpstreamModel = resolvedUpstreamModel
 				account = fresh
 				delegated = true
