@@ -346,6 +346,26 @@ jobs:
           smoke_get "/api/v1/admin/hosting/calibration/preview" | grep -q '"recommendations"'
           smoke_get "/api/v1/groups/available" >/dev/null
 
+          # Live business E2E smoke via isolated fixture upstream (zero external dependency):
+          # 1) Ordinary Anthropic -> OpenAI bridge accepts context_management & unknown top-level fields
+          # 2) GET /v1/t3/usage-limits returns valid read-only contract
+          PG_USER=$(docker exec sub2api-v028-test-postgres-1 printenv POSTGRES_USER)
+          PG_DB=$(docker exec sub2api-v028-test-postgres-1 printenv POSTGRES_DB)
+          FIXTURE_KEY=$(docker exec sub2api-v028-test-postgres-1 psql -U "${PG_USER}" -d "${PG_DB}" -tA -c "SELECT key FROM api_keys WHERE name = 'v028-fixture-key' AND status = 'active' AND deleted_at IS NULL ORDER BY id ASC LIMIT 1;")
+          if [[ -n "${FIXTURE_KEY}" ]]; then
+            MSG_JSON=$(docker exec sub2api-v028-test-portal-1 curl -fsS -X POST http://127.0.0.1:8080/v1/messages \
+              -H 'Content-Type: application/json' \
+              -H "x-api-key: ${FIXTURE_KEY}" \
+              -H 'anthropic-version: 2023-06-01' \
+              -d '{"model":"claude-opus-4-8","max_tokens":64,"stream":false,"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}],"context_management":{"edits":[{"type":"clear_thinking_20251015"}]},"unknown_smoke_field":true}')
+            printf '%s' "${MSG_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d.get("model")=="claude-opus-4-8",f"unexpected model: {d}"; text="".join(b.get("text","") for b in d.get("content",[]) if isinstance(b,dict)); assert "isolated fixture response" in text,f"unexpected content: {d}"; print("business smoke /v1/messages (OpenAI bridge + unknown fields) OK")'
+
+            T3_JSON=$(docker exec sub2api-v028-test-portal-1 curl -fsS -H "Authorization: Bearer ${FIXTURE_KEY}" http://127.0.0.1:8080/v1/t3/usage-limits)
+            printf '%s' "${T3_JSON}" | python3 -c 'import json,sys; d=json.load(sys.stdin); acc=d.get("accounts"); assert d.get("version")==1 and isinstance(acc,list),f"unexpected t3 usage-limits: {d}"; print(f"business smoke /v1/t3/usage-limits OK ({len(acc)} accounts)")'
+          else
+            echo "::warning::Skipping fixture business smoke: active v028-fixture-key not found in oldvps DB"
+          fi
+
           rm -f "${REL}/sub2api.bak-ci" "${STAGE}/sub2api-linux-amd64.tar.gz" "${STAGE}/SHA256SUMS"
           echo "ALL oldvps backend live smoke checks PASSED!"
           REMOTE_EOF
