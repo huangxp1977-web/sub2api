@@ -143,7 +143,9 @@ func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKe
 	client := clientFromContext(ctx, r.client)
 	tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		if !errors.Is(err, dbent.ErrTxStarted) {
+		// Ent's generated BeginTx returns a fresh errors.New(...) instead of
+		// the sentinel dbent.ErrTxStarted, so match its message as well.
+		if !errors.Is(err, dbent.ErrTxStarted) && err.Error() != dbent.ErrTxStarted.Error() {
 			return nil, err
 		}
 	} else {
