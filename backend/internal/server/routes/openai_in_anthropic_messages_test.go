@@ -102,7 +102,7 @@ func TestV028OrdinaryAnthropicGroupOpenAI(t *testing.T) {
 		{"unbound_openai_alias_is_not_forwarded", service.AccountTypeAPIKey, "gpt-public", true, false, false, 0},
 		{"stale_binding_not_sent", service.AccountTypeAPIKey, "gpt-public", true, true, false, 0},
 		{"stale_binding_reselects", service.AccountTypeAPIKey, "gpt-public", true, true, false, 6206},
-		{"unsupported_field_rejected", service.AccountTypeAPIKey, "gpt-public", true, true, false, 0},
+		{"unknown_fields_ignored", service.AccountTypeAPIKey, "gpt-public", true, true, false, 6202},
 		{"api_key_excluded_from_oauth_only_group", service.AccountTypeAPIKey, "gpt-public", true, true, false, 0},
 		{"oauth_allowed_in_oauth_only_group", service.AccountTypeOAuth, "gpt-public", true, true, true, 6202},
 		{"production_claude_api_key", service.AccountTypeAPIKey, "claude-opus-4-8", true, true, false, 6202},
@@ -224,8 +224,8 @@ func TestV028OrdinaryAnthropicGroupOpenAI(t *testing.T) {
 			// business forwarding directly without triggering S2A-020 single-block
 			// identity pre-classification on the shared Codex upstream stub.
 			requestBody := `{"model":"` + tc.model + `","max_tokens":64,"messages":[{"role":"user","content":[{"type":"text","text":"hello"},{"type":"text","text":"world"}]}],"stream":` + stream + `}`
-			if tc.name == "unsupported_field_rejected" {
-				requestBody = requestBody[:len(requestBody)-1] + `,"unsupported_example_parameter":{"required":true}}`
+			if tc.name == "unknown_fields_ignored" {
+				requestBody = requestBody[:len(requestBody)-1] + `,"context_management":{"edits":[{"type":"clear_thinking_20251015"}]},"unsupported_example_parameter":{"required":true}}`
 			}
 			req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(requestBody))
 			req.Header.Set("Content-Type", "application/json")
@@ -238,9 +238,6 @@ func TestV028OrdinaryAnthropicGroupOpenAI(t *testing.T) {
 				if tc.name == "stale_binding_not_sent" {
 					require.True(t, repo.revokedRead, "dispatcher did not check current account state")
 					require.GreaterOrEqual(t, rec.Code, http.StatusBadRequest, rec.Body.String())
-				} else if tc.name == "unsupported_field_rejected" {
-					require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
-					require.Contains(t, rec.Body.String(), "unsupported_example_parameter")
 				} else {
 					require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
 				}
