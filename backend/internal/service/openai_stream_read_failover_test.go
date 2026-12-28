@@ -95,7 +95,9 @@ func TestChatStreamReadErrorBeforeOutputFailsOver(t *testing.T) {
 func TestCompatReadErrorFailoverKeepsTempUnschedRuleScope(t *testing.T) {
 	type handleFunc func(*OpenAIGatewayService, *http.Response, *gin.Context, *Account, string, string, string, time.Time) (*OpenAIForwardResult, error)
 	for name, handle := range map[string]handleFunc{
-		"messages stream":   (*OpenAIGatewayService).handleAnthropicStreamingResponse,
+		"messages stream": func(s *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
+			return s.handleAnthropicStreamingResponse(resp, c, account, originalModel, billingModel, upstreamModel, startTime)
+		},
 		"messages buffered": (*OpenAIGatewayService).handleAnthropicBufferedStreamingResponse,
 		"chat buffered":     (*OpenAIGatewayService).handleChatBufferedStreamingResponse,
 		"chat stream": func(s *OpenAIGatewayService, resp *http.Response, c *gin.Context, account *Account, originalModel, billingModel, upstreamModel string, startTime time.Time) (*OpenAIForwardResult, error) {
