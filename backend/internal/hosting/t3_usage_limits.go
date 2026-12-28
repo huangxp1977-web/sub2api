@@ -100,7 +100,8 @@ func (r *Runtime) ReadUserT3UsageLimits(ctx context.Context, userID int64, now t
 		if card.BoundAccountID == nil {
 			continue
 		}
-		if _, ok := activeEmails[*card.BoundAccountID]; !ok {
+		email, ok := activeEmails[*card.BoundAccountID]
+		if !ok {
 			continue
 		}
 
@@ -150,9 +151,13 @@ func (r *Runtime) ReadUserT3UsageLimits(ctx context.Context, userID int64, now t
 		if len(windows) == 0 {
 			continue
 		}
+		cardLabel := fmt.Sprintf("Claude 卡 %d", len(accounts)+1)
+		if masked := MaskClaudeIdentifier(email); masked != nil {
+			cardLabel = *masked
+		}
 		accounts = append(accounts, T3UsageLimitAccount{
 			ID:      T3OpaqueCardID(card.CardID),
-			Label:   fmt.Sprintf("Claude 卡 %d", len(accounts)+1),
+			Label:   cardLabel,
 			Windows: windows,
 		})
 	}
