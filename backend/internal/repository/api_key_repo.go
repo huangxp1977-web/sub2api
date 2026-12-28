@@ -277,8 +277,10 @@ func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKe
 	if err != nil && !dbent.IsNotFound(err) {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 	}
 	return apiKeyEntityToService(m), nil
 }
