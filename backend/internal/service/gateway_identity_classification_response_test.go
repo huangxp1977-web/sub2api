@@ -42,7 +42,9 @@ func TestIdentityClassifierCodexResponseBoundary(t *testing.T) {
 				sends.Add(1)
 				w.Header()["Content-Type"] = tc.header // nil suppresses net/http sniffing
 				if tc.atReadDeadline {
-					w.(http.Flusher).Flush()
+					if flusher, ok := w.(http.Flusher); ok {
+						flusher.Flush()
+					}
 					<-r.Context().Done()
 					return
 				}

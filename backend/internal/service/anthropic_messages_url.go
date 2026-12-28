@@ -10,9 +10,7 @@ import (
 // all other upstreams, including Cloudflare's native gateway, keep it.
 func buildClaudeSupplyAnthropicMessagesURL(baseURL string) string {
 	baseURL = strings.TrimRight(baseURL, "/")
-	if strings.HasSuffix(baseURL, "/v1") {
-		baseURL = strings.TrimSuffix(baseURL, "/v1")
-	}
+	baseURL = strings.TrimSuffix(baseURL, "/v1")
 	return buildAnthropicMessagesURL(baseURL)
 }
 

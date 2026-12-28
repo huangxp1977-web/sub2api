@@ -28,7 +28,7 @@ type ClaudeSupplySlotAcquirer interface {
 // ErrClaudeSupplyConfirmedEmpty is not interchangeable with unavailable storage or transport.
 var errSVGSupplyCandidateExpired = errors.New("SVG supply candidate confirmed expired before send")
 
-var ErrClaudeSupplyConfirmedEmpty = errors.New("Claude supply inventory checked and empty for target")
+var ErrClaudeSupplyConfirmedEmpty = errors.New("claude supply inventory checked and empty for target")
 
 type ClaudeSupplyRequest struct {
 	APIKeyID, UserID, GroupID int64

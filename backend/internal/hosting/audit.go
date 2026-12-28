@@ -123,7 +123,7 @@ func isNilQuerier(q Querier) bool {
 	}
 	v := reflect.ValueOf(q)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
 		return v.IsNil()
 	default:
 		return false
@@ -505,7 +505,7 @@ func (r *Runtime) loadAuditCards(ctx context.Context) ([]Card, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Card
 	for rows.Next() {
 		c, err := scanCard(rows)
@@ -522,7 +522,7 @@ func (r *Runtime) loadAuditWindows(ctx context.Context) ([]CardWindow, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []CardWindow
 	for rows.Next() {
 		w, err := scanWindow(rows)
@@ -544,7 +544,7 @@ func (r *Runtime) loadAuditAttributions(ctx context.Context) ([]auditAttribution
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []auditAttributionRow
 	for rows.Next() {
 		var a auditAttributionRow

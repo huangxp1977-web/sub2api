@@ -7,7 +7,6 @@ import (
 )
 
 func TestNeutralizeSystemIdentity(t *testing.T) {
-	const attribution = "x-anthropic-billing-header: cc_version=fixture; cc_entrypoint=fixture;"
 	tests := []struct {
 		name string
 		text string

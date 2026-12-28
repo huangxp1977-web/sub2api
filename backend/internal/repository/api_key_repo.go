@@ -140,12 +140,16 @@ func (r *apiKeyRepository) GetByIDForAuth(ctx context.Context, id int64) (*servi
 func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKey) (*service.APIKey, error) {
 	// Ent loads edges separately. Keep the key, group mode and user projection
 	// in one snapshot so concurrent changes cannot mix billing modes.
-	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	client := clientFromContext(ctx, r.client)
+	tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, err
+		if !errors.Is(err, dbent.ErrTxStarted) {
+			return nil, err
+		}
+	} else {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
 	}
-	defer func() { _ = tx.Rollback() }()
-	client := tx.Client()
 	m, err := client.APIKey.Query().Where(apikey.DeletedAtIsNil(), match).
 		Select(
 			apikey.FieldID,
