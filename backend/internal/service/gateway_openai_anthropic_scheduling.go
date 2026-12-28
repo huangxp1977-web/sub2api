@@ -127,11 +127,14 @@ func (s *GatewayService) appendOrdinaryAnthropicOpenAIAccounts(ctx context.Conte
 // ValidateOrdinaryAnthropicMessagesFields rejects fields with no top-level
 // representation in the bridge. Native Anthropic requests keep their usual
 // handling; raw inner payloads and dynamic tool schemas are not altered here.
+// context_management is accepted because Claude Code CLI sends it by default on
+// initial requests and ForwardAsAnthropic safely ignores it when unmarshaling
+// into apicompat.AnthropicRequest.
 func ValidateOrdinaryAnthropicMessagesFields(body []byte) error {
 	var fieldErr error
 	gjson.ParseBytes(body).ForEach(func(key, _ gjson.Result) bool {
 		switch key.String() {
-		case "model", "max_tokens", "system", "messages", "tools", "stream", "temperature", "top_p", "stop_sequences", "thinking", "tool_choice", "metadata", "output_config", "cache_control":
+		case "model", "max_tokens", "system", "messages", "tools", "stream", "temperature", "top_p", "stop_sequences", "thinking", "tool_choice", "metadata", "output_config", "cache_control", "context_management":
 			return true
 		default:
 			fieldErr = fmt.Errorf("unsupported Messages field %q on this OpenAI bridge", truncateString(key.String(), 96))
