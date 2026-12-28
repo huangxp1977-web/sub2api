@@ -244,10 +244,19 @@ func issueCardWithRuntime(
 	if boundAccountID != nil && *boundAccountID > 0 {
 		seed = *boundAccountID
 	}
-	staggered := staggerEffectiveAt(cards, effectiveAt, seed, time.Now().UTC())
+	now := time.Now().UTC()
+	staggered := staggerEffectiveAt(cards, effectiveAt, seed, now)
 	if !staggered.Equal(effectiveAt) {
 		effectiveAt = staggered
 		expiresAt = hosting.BeijingCalendarMonthExpiry(effectiveAt)
+		if setCurrent {
+			if err := hosting.ValidateCardInterval(hosting.Card{
+				EffectiveAt: effectiveAt,
+				ExpiresAt:   &expiresAt,
+			}, now); err != nil {
+				return hosting.Card{}, infraerrors.BadRequest("HOSTING_CARD_NOT_CURRENT_ELIGIBLE", "cannot set future or expired card as current after staggering")
+			}
+		}
 	}
 	planCopy := planCode
 	expCopy := expiresAt

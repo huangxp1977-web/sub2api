@@ -28,6 +28,7 @@ func TestHostingCardBoundAccountMigration(t *testing.T) {
 	require.Contains(t, sql, "subscription_type = 'hosting'")
 
 	// Deterministic 10-30 min stagger for same-timestamp active cards with historical attribution guard
+	require.Contains(t, sql, "IF to_regclass('hosting.usage_attribution') IS NOT NULL AND to_regclass('public.usage_logs') IS NOT NULL THEN")
 	require.Contains(t, sql, "600 + ((ABS(card_id * 2654435761)) % 1201)")
 	require.Contains(t, sql, "NOT EXISTS (")
 	require.Contains(t, sql, "FROM hosting.usage_attribution ua")

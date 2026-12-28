@@ -173,6 +173,7 @@ func (s *adminServiceImpl) hydrateHostingGroupUsers(ctx context.Context, groups 
 		WHERE uag.group_id = ANY($1)
 		ORDER BY uag.user_id ASC`, pq.Array(hostingIDs))
 	if err != nil {
+		logger.LegacyPrintf("service.admin", "hydrate hosting group users query failed: %v", err)
 		return
 	}
 	defer rows.Close()
@@ -185,11 +186,15 @@ func (s *adminServiceImpl) hydrateHostingGroupUsers(ctx context.Context, groups 
 		var gid, uid int64
 		var email string
 		if err := rows.Scan(&gid, &uid, &email); err != nil {
+			logger.LegacyPrintf("service.admin", "hydrate hosting group users scan failed: %v", err)
 			continue
 		}
 		if _, exists := owners[gid]; !exists {
 			owners[gid] = owner{uid: uid, email: email}
 		}
+	}
+	if err := rows.Err(); err != nil {
+		logger.LegacyPrintf("service.admin", "hydrate hosting group users iterate failed: %v", err)
 	}
 	for i := range groups {
 		if o, ok := owners[groups[i].ID]; ok {

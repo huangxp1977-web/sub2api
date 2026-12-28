@@ -216,3 +216,35 @@ func TestListHostingOverview_IncludesAdminBoundAccountName(t *testing.T) {
 	require.Equal(t, "alice.claude@gmail.com", *page.Items[0].Cards[0].BoundAccountName)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
+
+func TestIssueHostingCard_RejectsSetCurrentWhenStaggerPushesIntoFuture(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer db.Close()
+
+	svc := &adminServiceImpl{primaryDB: db, hostingRuntime: hosting.NewRuntime(db)}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	eff := now.Add(-2 * time.Minute)
+	exp := hosting.BeijingCalendarMonthExpiry(eff)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery(`SELECT id FROM public\.users WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+		WithArgs(int64(7)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id",
+		}).AddRow(int64(11), int64(7), 1, "default", eff, exp, "order:1", true, int64(501)))
+	mock.ExpectRollback()
+
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:      7,
+		EffectiveAt: eff,
+		EvidenceRef: "order:2",
+		SetCurrent:  true,
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "cannot set future or expired card as current after staggering")
+	require.NoError(t, mock.ExpectationsWereMet())
+}

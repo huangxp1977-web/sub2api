@@ -79,63 +79,66 @@ BEGIN
 
         -- Deterministic 10-30 min stagger for unexpired active cards sharing identical (user_id, effective_at, expires_at).
         -- Keeps the lowest ordinal card unchanged; skips any card with an assigned attribution earlier than new_effective_at.
-        WITH ranked AS (
-            SELECT
-                c.card_id,
-                c.user_id,
-                c.ordinal,
-                c.effective_at,
-                c.expires_at,
-                ROW_NUMBER() OVER (
-                    PARTITION BY c.user_id, c.effective_at, c.expires_at
-                    ORDER BY c.ordinal ASC, c.card_id ASC
-                ) AS rn
-            FROM hosting.card c
-            WHERE c.expires_at IS NOT NULL
-              AND c.expires_at > NOW()
-        ),
-        steps AS (
-            SELECT
-                r.card_id,
-                r.user_id,
-                r.effective_at,
-                r.expires_at,
-                r.rn,
-                CASE
-                    WHEN r.rn = 1 THEN 0::BIGINT
-                    ELSE (600 + ((ABS(card_id * 2654435761)) % 1201))::BIGINT
-                END AS step_secs
-            FROM ranked r
-        ),
-        staggered AS (
-            SELECT
-                s.card_id,
-                s.rn,
-                s.effective_at + make_interval(secs => SUM(s.step_secs) OVER (
-                    PARTITION BY s.user_id, s.effective_at, s.expires_at
-                    ORDER BY s.rn ASC
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )) AS new_effective_at,
-                s.expires_at + make_interval(secs => SUM(s.step_secs) OVER (
-                    PARTITION BY s.user_id, s.effective_at, s.expires_at
-                    ORDER BY s.rn ASC
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                )) AS new_expires_at
-            FROM steps s
-        )
-        UPDATE hosting.card c
-           SET effective_at = st.new_effective_at,
-               expires_at = st.new_expires_at
-          FROM staggered st
-         WHERE c.card_id = st.card_id
-           AND st.rn >= 2
-           AND NOT EXISTS (
-               SELECT 1
-               FROM hosting.usage_attribution ua
-               LEFT JOIN public.usage_logs ul ON ul.id = ua.usage_log_id
-               WHERE ua.card_id = st.card_id
-                 AND ua.status = 'assigned'
-                 AND COALESCE(ua.usage_at, ul.created_at) < st.new_effective_at
-           );
+        IF to_regclass('hosting.usage_attribution') IS NOT NULL
+           AND to_regclass('public.usage_logs') IS NOT NULL THEN
+            WITH ranked AS (
+                SELECT
+                    c.card_id,
+                    c.user_id,
+                    c.ordinal,
+                    c.effective_at,
+                    c.expires_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY c.user_id, c.effective_at, c.expires_at
+                        ORDER BY c.ordinal ASC, c.card_id ASC
+                    ) AS rn
+                FROM hosting.card c
+                WHERE c.expires_at IS NOT NULL
+                  AND c.expires_at > NOW()
+            ),
+            steps AS (
+                SELECT
+                    r.card_id,
+                    r.user_id,
+                    r.effective_at,
+                    r.expires_at,
+                    r.rn,
+                    CASE
+                        WHEN r.rn = 1 THEN 0::BIGINT
+                        ELSE (600 + ((ABS(card_id * 2654435761)) % 1201))::BIGINT
+                    END AS step_secs
+                FROM ranked r
+            ),
+            staggered AS (
+                SELECT
+                    s.card_id,
+                    s.rn,
+                    s.effective_at + make_interval(secs => SUM(s.step_secs) OVER (
+                        PARTITION BY s.user_id, s.effective_at, s.expires_at
+                        ORDER BY s.rn ASC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    )) AS new_effective_at,
+                    s.expires_at + make_interval(secs => SUM(s.step_secs) OVER (
+                        PARTITION BY s.user_id, s.effective_at, s.expires_at
+                        ORDER BY s.rn ASC
+                        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+                    )) AS new_expires_at
+                FROM steps s
+            )
+            UPDATE hosting.card c
+               SET effective_at = st.new_effective_at,
+                   expires_at = st.new_expires_at
+              FROM staggered st
+             WHERE c.card_id = st.card_id
+               AND st.rn >= 2
+               AND NOT EXISTS (
+                   SELECT 1
+                   FROM hosting.usage_attribution ua
+                   LEFT JOIN public.usage_logs ul ON ul.id = ua.usage_log_id
+                   WHERE ua.card_id = st.card_id
+                     AND ua.status = 'assigned'
+                     AND COALESCE(ua.usage_at, ul.created_at) < st.new_effective_at
+               );
+        END IF;
     END IF;
 END $$;

@@ -224,10 +224,17 @@ func normalizePortalPlanCode(raw *string) *string {
 
 // ActiveBoundAccountEmails returns a map of account_id -> email/name for all
 // active, non-deleted native Claude accounts currently assigned to the user's
-// active hosting group(s).
+// active hosting group(s). Prefers an email-shaped a.name, falling back to
+// credentials/extra email_address before a non-email a.name.
 func (r *Runtime) ActiveBoundAccountEmails(ctx context.Context, userID int64) (map[int64]string, error) {
 	rows, err := r.qu.QueryContext(ctx, `SELECT DISTINCT a.id,
-		COALESCE(NULLIF(a.name,''), NULLIF(a.credentials->>'email_address',''), NULLIF(a.extra->>'email_address',''), '')
+		COALESCE(
+			CASE WHEN position('@' in COALESCE(a.name,'')) > 1 THEN a.name END,
+			NULLIF(a.credentials->>'email_address',''),
+			NULLIF(a.extra->>'email_address',''),
+			NULLIF(a.name,''),
+			''
+		)
 		FROM public.groups g
 		JOIN public.user_allowed_groups uag ON uag.group_id = g.id AND uag.user_id = $1
 		JOIN public.account_groups ag ON ag.group_id = g.id
