@@ -84,8 +84,7 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(10)).
@@ -117,8 +116,7 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(11)).
@@ -157,8 +155,7 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(12)).
@@ -190,8 +187,7 @@ func TestReadUserPortalCards_MaskedClaudeIDHonesty(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(13)).
@@ -223,8 +219,7 @@ func TestReadUserPortalCards_IncompleteCoverageNullsCumulativeAndWindow(t *testi
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
 	eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -296,8 +291,7 @@ func TestReadUserPortalCards_IdleReadyAndCompleteCumulative(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
 	eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -377,8 +371,7 @@ func TestReadUserPortalCards_UsesReadOnlySnapshotAndChecksGroupExclusivity(t *te
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
 	eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -454,8 +447,7 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(50)).
@@ -517,8 +509,7 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(51)).
@@ -549,8 +540,7 @@ func TestReadUserPortalCards_ExcludesExpiredCards(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(52)).

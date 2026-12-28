@@ -280,7 +280,7 @@ func (h *GatewayHandler) handleMessagesClaudeSupply(c *gin.Context, supply *gate
 				switch event {
 				case "content_block_delta":
 					if gjson.GetBytes(copied, "delta.type").Str == "text_delta" {
-						svgTextBuf.WriteString(gjson.GetBytes(copied, "delta.text").Str)
+						_, _ = svgTextBuf.WriteString(gjson.GetBytes(copied, "delta.text").Str)
 					}
 				case "message_delta":
 					if reason := gjson.GetBytes(copied, "delta.stop_reason").Str; reason != "" {
@@ -525,7 +525,7 @@ func messagesClaudeNativeBodyValidated(snapshot service.ClaudeSupplyNativeResult
 		if block.Type != "text" || strings.TrimSpace(block.Text) == "" {
 			return nil, "", ""
 		}
-		joined.WriteString(block.Text)
+		_, _ = joined.WriteString(block.Text)
 	}
 	switch message.StopReason {
 	case "end_turn", "max_tokens", "refusal":

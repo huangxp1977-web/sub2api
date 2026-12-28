@@ -295,7 +295,7 @@ func (r *Runtime) PendingSummary(ctx context.Context, userID int64) ([]PendingEn
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []PendingEntry
 	for rows.Next() {
 		var p PendingEntry
@@ -322,7 +322,7 @@ func (r *Runtime) CurrentCard(ctx context.Context, userID int64, now time.Time) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	if rows.Next() {
 		c, err := scanCard(rows)
 		if err != nil {

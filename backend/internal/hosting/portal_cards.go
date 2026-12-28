@@ -248,8 +248,7 @@ func (r *Runtime) ActiveBoundAccountEmails(ctx context.Context, userID int64) (m
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
+	defer func() { _ = rows.Close() }()
 	out := make(map[int64]string)
 	for rows.Next() {
 		var id int64

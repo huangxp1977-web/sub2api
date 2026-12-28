@@ -170,7 +170,7 @@ func runHostingRecovery(args []string) int {
 	if err != nil {
 		report.Results, report.Error = uncheckedHostingRecovery(ids), "inspection_failed"
 	} else {
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		report.Results, report.Error = recoverHostingBatch(db, scope, ids, apply.value)
 	}
 	if report.Error != "" {

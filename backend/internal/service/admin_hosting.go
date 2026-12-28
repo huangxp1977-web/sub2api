@@ -313,12 +313,12 @@ func (s *adminServiceImpl) syncHostingCardsForAccount(ctx context.Context, accou
 	for rows.Next() {
 		var b binding
 		if scanErr := rows.Scan(&b.groupID, &b.userID); scanErr != nil {
-			rows.Close()
+			_ = rows.Close()
 			return scanErr
 		}
 		targets = append(targets, b)
 	}
-	rows.Close()
+	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
@@ -521,8 +521,8 @@ func (s *adminServiceImpl) ResolveHostingPendingAttribution(ctx context.Context,
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		usageUserID    int64
-		nativeCreated  time.Time
+		usageUserID   int64
+		nativeCreated time.Time
 	)
 	if err := tx.QueryRowContext(ctx,
 		`SELECT user_id, created_at FROM public.usage_logs WHERE id = $1 FOR NO KEY UPDATE`,
@@ -653,7 +653,9 @@ func (s *adminServiceImpl) ResolveHostingPendingAttribution(ctx context.Context,
 // ConvertGroupToHosting converts an anthropic subscription group to hosting in
 // place while keeping existing user_subscriptions rows untouched for rollback.
 // Lock order matches userRepository.AddGroupToAllowedGroups:
-//   groups (FOR UPDATE) -> users (ORDER BY id FOR UPDATE)
+//
+//	groups (FOR UPDATE) -> users (ORDER BY id FOR UPDATE)
+//
 // so concurrent AddGroupToAllowedGroups calls cannot deadlock.
 func (s *adminServiceImpl) ConvertGroupToHosting(ctx context.Context, groupID int64, input ConvertGroupToHostingInput) (*ConvertGroupToHostingResult, error) {
 	if groupID <= 0 {
@@ -850,7 +852,8 @@ func (s *adminServiceImpl) ConvertGroupToHosting(ctx context.Context, groupID in
 // transitions a group into active hosting state (standard -> hosting on an
 // active group, or inactive -> active on a hosting group).
 // Lock order matches ConvertGroupToHosting and AddGroupToAllowedGroups:
-//   groups (FOR UPDATE) -> users (ORDER BY id FOR UPDATE).
+//
+//	groups (FOR UPDATE) -> users (ORDER BY id FOR UPDATE).
 func (s *adminServiceImpl) guardHostingGroupActivation(ctx context.Context, groupID int64) error {
 	tx, err := s.primaryDB.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
@@ -859,9 +862,9 @@ func (s *adminServiceImpl) guardHostingGroupActivation(ctx context.Context, grou
 	defer func() { _ = tx.Rollback() }()
 
 	var (
-		lockedGroupID    int64
-		lockedStatus     string
-		lockedSubType    string
+		lockedGroupID int64
+		lockedStatus  string
+		lockedSubType string
 	)
 	if err := tx.QueryRowContext(ctx,
 		`SELECT id, status, subscription_type FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`,

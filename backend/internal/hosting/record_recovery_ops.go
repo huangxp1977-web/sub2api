@@ -69,7 +69,7 @@ func InspectRecordRecovery(ctx context.Context, db *sql.DB, scope RequestWindowS
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, recordRecoveryTimeouts); err != nil {
 		return nil, err
 	}
@@ -121,7 +121,7 @@ func ApplyRecordRecovery(ctx context.Context, db *sql.DB, scope RequestWindowSco
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, recordRecoveryTimeouts); err != nil {
 		return err
 	}

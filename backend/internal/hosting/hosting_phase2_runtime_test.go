@@ -21,8 +21,7 @@ func TestPublishPolicy_TrimsPlanCode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		pub := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 
@@ -59,8 +58,7 @@ func TestPublishPolicy_TrimsPlanCode(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		pub := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
 
@@ -131,8 +129,7 @@ func TestCheckCardAdmission_DemandDrivenVirtualWindowWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(100)).
 			WillReturnRows(cardRows(nil))
@@ -182,8 +179,7 @@ func TestCheckCardAdmission_DemandDrivenVirtualWindowWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(100)).
 			WillReturnRows(cardRows("pro"))
@@ -227,8 +223,7 @@ func TestCheckCardAdmission_DemandDrivenVirtualWindowWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(100)).
 			WillReturnRows(cardRows("default"))
@@ -266,8 +261,7 @@ func TestCheckCardAdmission_DemandDrivenVirtualWindowWhenIdle(t *testing.T) {
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		prevEnd := now.Add(-time.Hour)
 		prevStart := prevEnd.Add(-Period5h)
 		prev5h := sqlmock.NewRows([]string{
@@ -366,7 +360,7 @@ func TestRecordSettledUsage_PureHostingNullSubscriptionIDAndCrossExpiryUsageAt(t
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		tx, err := db.Begin()
 		if err != nil {
@@ -383,8 +377,7 @@ func TestRecordSettledUsage_PureHostingNullSubscriptionIDAndCrossExpiryUsageAt(t
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		scope := RequestWindowScope{UserID: 10, GroupID: 20, SubscriptionID: nil}
 		frozen := RequestAdmission{userID: 10, cardID: 100, admittedAt: admittedAt}
 
@@ -501,8 +494,7 @@ func TestAuditHostingData_UsageAtCrossExpiryAndOutOfTerm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
 	c1Exp := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)
 	now := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
@@ -563,8 +555,7 @@ func TestRecordSettledUsage_OutOfOrderIdleWindowAlignsToWinner(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	scope := RequestWindowScope{UserID: 10, GroupID: 20, SubscriptionID: nil}
 	frozenA := RequestAdmission{userID: 10, cardID: 100, admittedAt: admittedA}
 
@@ -650,8 +641,7 @@ func TestRecordSettledUsage_UnresolvableOverlapWritesPendingNotAssigned(t *testi
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	scope := RequestWindowScope{UserID: 10, GroupID: 20, SubscriptionID: nil}
 	frozenA := RequestAdmission{userID: 10, cardID: 100, admittedAt: admittedA}
 
@@ -719,8 +709,7 @@ func TestCheckCardAdmission_DetectsUncoveredAssignedRowEvenAfterWindowClosed(t *
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 		WithArgs(int64(100)).
 		WillReturnRows(sqlmock.NewRows([]string{
@@ -783,8 +772,7 @@ func TestRecoverSettledUsage_PureHostingCrossExpirySetsUsageAt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	scope := RequestWindowScope{UserID: 10, GroupID: 20, SubscriptionID: nil}
 	frozen := RequestAdmission{userID: 10, cardID: 100, admittedAt: admittedAt}
 	evidence := recordIntentEvidence(7001, frozen)

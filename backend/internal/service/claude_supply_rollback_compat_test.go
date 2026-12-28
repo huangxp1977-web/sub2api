@@ -30,7 +30,7 @@ func TestClaudeSupplyRollbackReadsWithoutReactivation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			order := 1
 			account := &Account{ID: 4242, Platform: PlatformAnthropic, Type: AccountTypeAPIKey,
-				CreatedAt: now.Add(-3*time.Hour), UpdatedAt: now.Add(-2*time.Hour), Credentials: map[string]any{"api_key": "synthetic-rollback-fixture"}}
+				CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour), Credentials: map[string]any{"api_key": "synthetic-rollback-fixture"}}
 			cfg := &config.Config{}
 			cfg.JWT.Secret = "synthetic rollback fixture"
 			fixture := &rebindTestRepo{}

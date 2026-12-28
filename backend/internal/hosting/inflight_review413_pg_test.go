@@ -257,7 +257,7 @@ func explainReview413(t *testing.T, db *sql.DB, card Card, scope RequestWindowSc
 				if err == nil {
 					err = rows.Err()
 				}
-				rows.Close()
+				_ = rows.Close()
 			}
 		}
 		_ = tx.Rollback()

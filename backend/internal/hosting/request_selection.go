@@ -47,8 +47,7 @@ func selectRequestAdmission(ctx context.Context, db requestAdmissionDB, userID i
 	if err != nil {
 		return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: begin request selection: %w", err)
 	}
-	defer tx.Rollback()
-
+	defer func() { _ = tx.Rollback() }()
 	// NO KEY UPDATE conflicts with other selectors without blocking the FK's
 	// key-share lock just to insert a usage log for this user.
 	var lockedID int64
@@ -135,7 +134,7 @@ func lockRequestSelectionCards(ctx context.Context, tx *sql.Tx, userID int64) ([
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var cards []Card
 	for rows.Next() {
 		card, err := scanCard(rows)

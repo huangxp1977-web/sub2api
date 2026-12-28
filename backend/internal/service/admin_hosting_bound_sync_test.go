@@ -53,8 +53,7 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 	t.Run("ignores non-native-claude account without DB calls", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{primaryDB: db, hostingRuntime: hosting.NewRuntime(db)}
 		err = svc.syncHostingCardsForAccount(context.Background(), &Account{
 			ID:        50,
@@ -69,8 +68,7 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 	t.Run("auto-creates 1:1 bound card for native claude account in active hosting group", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{primaryDB: db, hostingRuntime: hosting.NewRuntime(db)}
 		mock.ExpectQuery(`(?s)SELECT g\.id, uag\.user_id FROM public\.groups g`).
 			WithArgs(pq.Array([]int64{10})).
@@ -109,8 +107,7 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 	t.Run("idempotent when account already has any bound card including expired", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{primaryDB: db, hostingRuntime: hosting.NewRuntime(db)}
 		mock.ExpectQuery(`(?s)SELECT g\.id, uag\.user_id FROM public\.groups g`).
 			WithArgs(pq.Array([]int64{10})).
@@ -139,8 +136,7 @@ func TestSyncHostingCardsForAccount(t *testing.T) {
 func TestListHostingOverview_IncludesAdminBoundAccountName(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	svc := &adminServiceImpl{}
 	svc.SetPrimaryDB(db)
 	svc.SetHostingRuntime(hosting.NewRuntime(db))
@@ -220,8 +216,7 @@ func TestListHostingOverview_IncludesAdminBoundAccountName(t *testing.T) {
 func TestIssueHostingCard_RejectsSetCurrentWhenStaggerPushesIntoFuture(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	svc := &adminServiceImpl{primaryDB: db, hostingRuntime: hosting.NewRuntime(db)}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	eff := now.Add(-2 * time.Minute)

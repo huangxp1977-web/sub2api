@@ -19,20 +19,20 @@ import (
 type hostingHandlerAdminStub struct {
 	*stubAdminService
 
-	lastIssueInput   *service.IssueHostingCardInput
-	issueCardResp    *hosting.Card
-	issueCardErr     error
-	listCardsUserID  int64
-	listCardsResp    []hosting.CardState
-	listCardsErr     error
-	lastPolicyInput  *service.PublishHostingPolicyInput
-	policyResp       *hosting.PolicyVersion
-	policyErr        error
-	listPoliciesResp []hosting.PolicyVersion
-	listPoliciesErr  error
-	lastResolveInput *service.ResolveHostingAttributionInput
-	resolveResp      *service.ResolveHostingAttributionResult
-	resolveErr       error
+	lastIssueInput     *service.IssueHostingCardInput
+	issueCardResp      *hosting.Card
+	issueCardErr       error
+	listCardsUserID    int64
+	listCardsResp      []hosting.CardState
+	listCardsErr       error
+	lastPolicyInput    *service.PublishHostingPolicyInput
+	policyResp         *hosting.PolicyVersion
+	policyErr          error
+	listPoliciesResp   []hosting.PolicyVersion
+	listPoliciesErr    error
+	lastResolveInput   *service.ResolveHostingAttributionInput
+	resolveResp        *service.ResolveHostingAttributionResult
+	resolveErr         error
 	lastConvertGID     int64
 	lastConvertInput   *service.ConvertGroupToHostingInput
 	convertResp        *service.ConvertGroupToHostingResult

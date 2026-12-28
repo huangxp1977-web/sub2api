@@ -177,7 +177,7 @@ func (s *adminServiceImpl) hydrateHostingGroupUsers(ctx context.Context, groups 
 		logger.LegacyPrintf("service.admin", "hydrate hosting group users query failed: %v", err)
 		return
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	type owner struct {
 		uid   int64
 		email string

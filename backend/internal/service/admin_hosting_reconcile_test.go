@@ -15,8 +15,7 @@ import (
 func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPendingAndSupplyCounts(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	svc := &adminServiceImpl{}
 	svc.SetPrimaryDB(db)
 	svc.SetHostingRuntime(hosting.NewRuntime(db))
@@ -127,8 +126,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 	t.Run("search_returns_expired_only_tenant_with_empty_cards", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{}
 		svc.SetPrimaryDB(db)
 		svc.SetHostingRuntime(hosting.NewRuntime(db))
@@ -169,8 +167,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 	t.Run("nil_hosting_runtime_does_not_panic_and_returns_empty_cards", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{}
 		svc.SetPrimaryDB(db)
 		// hostingRuntime intentionally nil
@@ -206,8 +203,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 func TestAdminService_GetHostingUserDetail_ExcludesExpiredCards(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	svc := &adminServiceImpl{}
 	svc.SetPrimaryDB(db)
 	svc.SetHostingRuntime(hosting.NewRuntime(db))
@@ -271,8 +267,7 @@ func TestAdminService_GetHostingUserDetail_ExcludesExpiredCards(t *testing.T) {
 func TestAdminService_GetHostingUserDetail_ReturnsGroupSupplyAccountsCardsAndPending(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	svc := &adminServiceImpl{}
 	svc.SetPrimaryDB(db)
 	svc.SetHostingRuntime(hosting.NewRuntime(db))
@@ -347,8 +342,7 @@ func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(
 	t.Run("escapes_like_wildcards", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{}
 		svc.SetPrimaryDB(db)
 
@@ -366,8 +360,7 @@ func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(
 	t.Run("huge_page_does_not_overflow_offset", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{}
 		svc.SetPrimaryDB(db)
 

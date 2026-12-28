@@ -29,7 +29,7 @@ func TestMain(m *testing.M) {
 			os.Exit(2)
 		}
 		testDB = db
-		defer db.Close()
+		defer func() { _ = db.Close() }()
 	}
 	os.Exit(m.Run())
 }

@@ -171,8 +171,7 @@ func (r *Runtime) EstimateDynamicPolicy(ctx context.Context, in CalibrationInput
 	if err != nil {
 		return nil, fmt.Errorf("hosting calibration query: %w", err)
 	}
-	defer rows.Close()
-
+	defer func() { _ = rows.Close() }()
 	type bucketKey struct {
 		plan string
 		kind WindowKind

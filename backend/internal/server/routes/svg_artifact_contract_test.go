@@ -324,8 +324,10 @@ func TestSVGArtifactContractHTTP(t *testing.T) {
 					require.Equal(t, 1, strings.Count(w.Body.String(), "event: message_stop"))
 				} else {
 					var msg struct {
-						Content    []struct{ Text string `json:"text"` } `json:"content"`
-						StopReason string                                `json:"stop_reason"`
+						Content []struct {
+							Text string `json:"text"`
+						} `json:"content"`
+						StopReason string `json:"stop_reason"`
 					}
 					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &msg))
 					require.Len(t, msg.Content, 1)

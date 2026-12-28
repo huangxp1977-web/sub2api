@@ -145,7 +145,7 @@ func TestOwnCodexNativeMessagesOutputBudget(t *testing.T) {
 						}
 						switch gjson.Get(j, "type").String() {
 						case "content_block_delta":
-							text.WriteString(gjson.Get(j, "delta.text").String())
+							_, _ = text.WriteString(gjson.Get(j, "delta.text").String())
 						case "message_delta":
 							reason = gjson.Get(j, "delta.stop_reason").String()
 							used = gjson.Get(j, "usage.output_tokens").Int()

@@ -55,8 +55,7 @@ func TestBoundAccount_PortalCardsVisibilitySequentialLabelsAndPrivacy(t *testing
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(10)).
@@ -101,8 +100,7 @@ func TestBoundAccount_PortalCardsVisibilitySequentialLabelsAndPrivacy(t *testing
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(10)).
@@ -145,8 +143,7 @@ func TestBoundAccount_PortalWindowClampsUsedUSDWhileCumulativeStaysRaw(t *testin
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	now := time.Date(2026, 12, 26, 4, 0, 0, 0, time.UTC)
 	eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	exp := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -220,8 +217,7 @@ func TestBoundAccount_HardCutoffAdmissionAndSelectRequestSkipsDeletedAccount(t *
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE card_id=\$1`).
 			WithArgs(int64(400)).
 			WillReturnRows(sqlmock.NewRows([]string{
@@ -268,8 +264,7 @@ func TestBoundAccount_HardCutoffAdmissionAndSelectRequestSkipsDeletedAccount(t *
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT id FROM public\.users WHERE id=\$1 FOR NO KEY UPDATE`).
 			WithArgs(int64(41)).
@@ -332,8 +327,7 @@ func TestBoundAccount_HardCutoffAdmissionAndSelectRequestSkipsDeletedAccount(t *
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectBegin()
 		mock.ExpectQuery(`SELECT id FROM public\.users WHERE id=\$1 FOR NO KEY UPDATE`).
 			WithArgs(int64(42)).

@@ -345,7 +345,7 @@ func TestPhase4PG_DynamicCalibrationMedianFilterClampAndPolicyNonRetroactivity(t
 	seedWindowSample("c-clean-2", resetAt, t0, t1, 0.10, 0.60, 20.0, false) // 20.0 / 0.50 = 40
 	seedWindowSample("c-clean-3", resetAt, t0, t1, 0.20, 0.70, 22.0, false) // 22.0 / 0.50 = 44
 	// 3 excluded samples
-	seedWindowSample("c-small", resetAt, t0, t1, 0.10, 0.14, 10.0, false) // delta=0.04 -> small_delta
+	seedWindowSample("c-small", resetAt, t0, t1, 0.10, 0.14, 10.0, false)  // delta=0.04 -> small_delta
 	seedWindowSample("c-capped", resetAt, t0, t1, 0.20, 1.00, 60.0, false) // u1=1.0 -> capped_utilization
 	seedWindowSample("c-multi", resetAt, t0, t1, 0.10, 0.60, 80.0, true)   // 2 users -> multi_user_account
 
