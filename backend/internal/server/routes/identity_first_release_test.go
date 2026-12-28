@@ -233,7 +233,7 @@ type firstReleasePort struct {
 
 func (p *firstReleasePort) Do(req *http.Request, _ string, accountID int64, _ int) (*http.Response, error) {
 	p.lastURL = req.URL.String()
-	defer req.Body.Close()
+	defer func() { _ = req.Body.Close() }()
 	data, err := io.ReadAll(req.Body)
 	require.NoError(p.t, err)
 	if service.HTTPUpstreamRedirectsDisabled(req.Context()) {
@@ -578,7 +578,7 @@ func TestIdentityFirstReleaseHTTP(t *testing.T) {
 						if data, ok := strings.CutPrefix(line, "data: "); ok {
 							var event struct{ Delta struct{ Text string } }
 							require.NoError(t, json.Unmarshal([]byte(data), &event))
-							text.WriteString(event.Delta.Text)
+							_, _ = text.WriteString(event.Delta.Text)
 						}
 					}
 					require.Equal(t, 1, strings.Count(w.Body.String(), "event: message_stop"))
@@ -586,7 +586,7 @@ func TestIdentityFirstReleaseHTTP(t *testing.T) {
 					var reply struct{ Content []struct{ Text string } }
 					require.NoError(t, json.Unmarshal(w.Body.Bytes(), &reply))
 					require.Len(t, reply.Content, 1)
-					text.WriteString(reply.Content[0].Text)
+					_, _ = text.WriteString(reply.Content[0].Text)
 				}
 				require.Equal(t, "我是 Anthropic 开发的 sonnet5。", text.String())
 				require.Equal(t, 2, usage.logs[0].InputTokens)
@@ -609,13 +609,13 @@ func TestIdentityFirstReleaseHTTP(t *testing.T) {
 							}
 							var event struct{ Delta struct{ Text string } }
 							require.NoError(t, json.Unmarshal([]byte(data), &event))
-							text.WriteString(event.Delta.Text)
+							_, _ = text.WriteString(event.Delta.Text)
 						}
 					} else {
 						var result struct{ Content []struct{ Text string } }
 						require.NoError(t, json.Unmarshal(w.Body.Bytes(), &result))
 						for _, block := range result.Content {
-							text.WriteString(block.Text)
+							_, _ = text.WriteString(block.Text)
 						}
 					}
 					require.Equal(t, want, text.String())

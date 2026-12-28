@@ -25,7 +25,7 @@ func queryRow(ctx context.Context, q Querier, query string, dest []any, args ...
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
 		if rows.Err() != nil {
 			return rows.Err()
@@ -225,7 +225,7 @@ func (r *Runtime) ListCards(ctx context.Context, userID int64) ([]Card, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	var out []Card
 	for rows.Next() {
 		c, err := scanCard(rows)

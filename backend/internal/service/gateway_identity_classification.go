@@ -157,7 +157,11 @@ func (s *GatewayService) ClassifyIdentityOnSelectedLine(ctx context.Context, acc
 		(claude.IsFable52(model) && evaluateAnthropicFableSchedulingThreshold(account, thresholds, now).ShouldPause) {
 		return "", "classifier_route_unavailable"
 	}
-	return s.callIdentityClassification(ctx, s.httpUpstream.(identityClassificationTransport), account, baseURL, endpoint, model, credential, instruction, text, observation)
+	transport, ok := s.httpUpstream.(identityClassificationTransport)
+	if !ok {
+		return "", "classifier_route_unavailable"
+	}
+	return s.callIdentityClassification(ctx, transport, account, baseURL, endpoint, model, credential, instruction, text, observation)
 }
 
 func (s *GatewayService) callIdentityClassification(ctx context.Context, transport identityClassificationTransport, account *Account, baseURL, endpoint, model, credential, instruction, text string, observation *IdentityClassificationObservation) (string, string) {
@@ -224,7 +228,7 @@ func runIdentityClassificationRequest(ctx context.Context, send func(*http.Reque
 		observation.HTTPStatus = res.StatusCode
 	}
 	if res != nil && res.Body != nil {
-		defer res.Body.Close()
+		defer func() { _ = res.Body.Close() }()
 	}
 	if err != nil || res == nil || res.Body == nil || ctx.Err() != nil {
 		if observation != nil && codexSSE {

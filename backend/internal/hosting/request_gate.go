@@ -77,8 +77,7 @@ func (r *Runtime) AuthorizeRequest(ctx context.Context, userID, cardID int64, no
 	if err != nil {
 		return RequestAdmission{}, Admission{}, fmt.Errorf("hosting: begin request admission: %w", err)
 	}
-	defer tx.Rollback()
-
+	defer func() { _ = tx.Rollback() }()
 	var ownedID int64
 	err = queryRow(ctx, tx, `SELECT card_id FROM hosting.card WHERE user_id=$1 AND card_id=$2`, []any{&ownedID}, userID, cardID)
 	if errors.Is(err, sql.ErrNoRows) {

@@ -91,10 +91,10 @@ type APIKey struct {
 }
 
 type Group struct {
-	ID             int64   `json:"id"`
-	Name           string  `json:"name"`
-	Description    string  `json:"description"`
-	Platform       string  `json:"platform"`
+	ID              int64   `json:"id"`
+	Name            string  `json:"name"`
+	Description     string  `json:"description"`
+	Platform        string  `json:"platform"`
 	RateMultiplier  float64 `json:"rate_multiplier"`
 	IsExclusive     bool    `json:"is_exclusive"`
 	PortalKeyHidden bool    `json:"portal_key_hidden"`

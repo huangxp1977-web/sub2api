@@ -66,8 +66,7 @@ func (r *Runtime) PreviewRequestWindows(ctx context.Context, scope RequestWindow
 	if err != nil {
 		return RequestWindowDecision{}, fmt.Errorf("hosting: begin request window preview: %w", err)
 	}
-	defer tx.Rollback()
-
+	defer func() { _ = tx.Rollback() }()
 	decision, err := previewRequestWindows(ctx, tx, scope, cardID, observedAt)
 	if err != nil {
 		return RequestWindowDecision{}, fmt.Errorf("hosting: read request window preview: %w", err)

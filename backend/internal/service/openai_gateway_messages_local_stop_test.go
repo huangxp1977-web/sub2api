@@ -85,7 +85,7 @@ func TestOwnGPTMessagesLocalStop(t *testing.T) {
 					switch gjson.Get(v, "type").String() {
 					case "content_block_delta":
 						if gjson.Get(v, "delta.type").String() == "text_delta" {
-							out.WriteString(gjson.Get(v, "delta.text").String())
+							_, _ = out.WriteString(gjson.Get(v, "delta.text").String())
 						}
 					case "message_delta":
 						reason = gjson.Get(v, "delta.stop_reason").String()

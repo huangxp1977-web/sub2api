@@ -9,23 +9,23 @@ import (
 	"strings"
 	"time"
 
-	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 	"github.com/Wei-Shaw/sub2api/internal/hosting"
+	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
 
 // HostingOverviewItem is one tenant row on the admin hosting reconciliation view.
 type HostingOverviewItem struct {
-	UserID                        int64      `json:"user_id"`
-	UserEmail                     string     `json:"user_email"`
-	GroupID                       *int64     `json:"group_id"`
-	GroupName                     string     `json:"group_name"`
-	GroupStatus                   string     `json:"group_status"`
-	PortalKeyHidden               bool       `json:"portal_key_hidden"`
-	UserAllowed                   bool       `json:"user_allowed"`
-	CardCount                     int        `json:"card_count"`
-	CurrentCardID                 *int64     `json:"current_card_id"`
-	CurrentCardOrdinal            *int       `json:"current_card_ordinal"`
-	CurrentCardExpiresAt          *time.Time `json:"current_card_expires_at"`
+	UserID                        int64                `json:"user_id"`
+	UserEmail                     string               `json:"user_email"`
+	GroupID                       *int64               `json:"group_id"`
+	GroupName                     string               `json:"group_name"`
+	GroupStatus                   string               `json:"group_status"`
+	PortalKeyHidden               bool                 `json:"portal_key_hidden"`
+	UserAllowed                   bool                 `json:"user_allowed"`
+	CardCount                     int                  `json:"card_count"`
+	CurrentCardID                 *int64               `json:"current_card_id"`
+	CurrentCardOrdinal            *int                 `json:"current_card_ordinal"`
+	CurrentCardExpiresAt          *time.Time           `json:"current_card_expires_at"`
 	PendingCount                  int                  `json:"pending_count"`
 	PrimaryClaudeSchedulableCount int                  `json:"primary_claude_schedulable_count"`
 	BackupSupplySchedulableCount  int                  `json:"backup_supply_schedulable_count"`
@@ -210,16 +210,15 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list hosting overview: %w", err)
 	}
-	defer rows.Close()
-
+	defer func() { _ = rows.Close() }()
 	items := make([]HostingOverviewItem, 0, pageSize)
 	for rows.Next() {
 		var (
-			it          HostingOverviewItem
-			gid         sql.NullInt64
-			curCardID   sql.NullInt64
-			curOrdinal  sql.NullInt32
-			curExpires  sql.NullTime
+			it         HostingOverviewItem
+			gid        sql.NullInt64
+			curCardID  sql.NullInt64
+			curOrdinal sql.NullInt32
+			curExpires sql.NullTime
 		)
 		if err := rows.Scan(
 			&it.UserID,
@@ -344,7 +343,7 @@ func (s *adminServiceImpl) GetHostingUserDetail(ctx context.Context, userID int6
 		if err != nil {
 			return nil, fmt.Errorf("load hosting supply accounts: %w", err)
 		}
-		defer acctRows.Close()
+		defer func() { _ = acctRows.Close() }()
 		for acctRows.Next() {
 			var sa HostingSupplyAccount
 			if err := acctRows.Scan(&sa.AccountID, &sa.Name, &sa.Platform, &sa.Type, &sa.Priority, &sa.Status, &sa.Schedulable); err != nil {

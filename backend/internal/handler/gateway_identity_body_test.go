@@ -227,7 +227,7 @@ func streamedText(t *testing.T, body string) string {
 			continue
 		}
 		if delta := gjson.Get(value, "delta.text"); delta.Exists() {
-			text.WriteString(delta.Str)
+			_, _ = text.WriteString(delta.Str)
 		}
 	}
 

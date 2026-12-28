@@ -84,11 +84,12 @@ func (f *FakeClaudeSupplyTransport) Prepare(_ context.Context, account *Account,
 	if f == nil || account == nil || account.Platform != f.Platform || strings.TrimSpace(model) == "" {
 		return ClaudeSupplyAttempt{}, ErrClaudeSupplyUnavailable
 	}
-	if f.Platform == PlatformAntigravity {
+	switch f.Platform {
+	case PlatformAntigravity:
 		if strings.TrimSpace(account.GetCredential("access_token")) == "" && strings.TrimSpace(account.GetCredential("api_key")) == "" {
 			return ClaudeSupplyAttempt{}, errors.New("antigravity credentials unavailable")
 		}
-	} else if f.Platform == PlatformAnthropic {
+	case PlatformAnthropic:
 		if strings.TrimSpace(account.GetCredential("api_key")) == "" && strings.TrimSpace(account.GetCredential("access_token")) == "" {
 			return ClaudeSupplyAttempt{}, errors.New("anthropic credentials unavailable")
 		}
@@ -336,7 +337,7 @@ func (a *ClaudeSupplyNativeAdapter) capture(ctx context.Context, resp *http.Resp
 		result.StatusCode = resp.StatusCode
 		result.Header = resp.Header.Clone()
 		if resp.Body != nil {
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -415,8 +416,8 @@ func claudeSupplyNativeSSE(body []byte, usage *claudeSupplyNativeUsage) bool {
 			case "event":
 				event, eventSet = string(value), true
 			case "data":
-				data.Write(value)
-				data.WriteByte('\n')
+				_, _ = data.Write(value)
+				_ = data.WriteByte('\n')
 			}
 			continue
 		}
@@ -499,7 +500,7 @@ type claudeSupplyLiveBody struct {
 	closeErr error
 }
 
-var errClaudeSupplyLiveIdle = errors.New("Claude supply live read timed out")
+var errClaudeSupplyLiveIdle = errors.New("claude supply live read timed out")
 
 func watchClaudeSupplyLiveBody(ctx context.Context, body io.ReadCloser, idle time.Duration) (*claudeSupplyLiveBody, func()) {
 	b := &claudeSupplyLiveBody{ReadCloser: body, idle: idle}
@@ -674,8 +675,8 @@ func (s *claudeSupplyNativeLiveText) read(body io.Reader) error {
 			}
 			event = value
 		case "data":
-			data.WriteString(value)
-			data.WriteByte('\n')
+			_, _ = data.WriteString(value)
+			_ = data.WriteByte('\n')
 		default:
 			return ErrClaudeSupplyNativeResponse
 		}
@@ -997,12 +998,6 @@ type ClaudeSupplyAntigravityAdapter struct {
 
 func NewClaudeSupplyAntigravityAdapter(upstream HTTPUpstream, body []byte) *ClaudeSupplyAntigravityAdapter {
 	return &ClaudeSupplyAntigravityAdapter{upstream: upstream, body: bytes.Clone(body)}
-}
-
-func newIdentityAntigravityAdapter(upstream HTTPUpstream, body []byte) *ClaudeSupplyAntigravityAdapter {
-	a := NewClaudeSupplyAntigravityAdapter(upstream, body)
-	a.identityProbe = true
-	return a
 }
 
 func (a *ClaudeSupplyAntigravityAdapter) Result() *ClaudeSupplyAntigravityResult {
@@ -1444,7 +1439,7 @@ func (s *claudeSupplyAGCollection) appendFrame(data []byte) (accepted bool) {
 				part.Inline != nil || part.File != nil || part.ExecutableCode != nil || part.CodeExecutionResult != nil {
 				return false
 			}
-			s.text.WriteString(*part.Text)
+			_, _ = s.text.WriteString(*part.Text)
 		}
 	}
 	switch candidate.Finish {

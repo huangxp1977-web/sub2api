@@ -23,8 +23,7 @@ func TestEstimateDynamicPolicy_FiltersNoisyCappedAndMultiUserSamples(t *testing.
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		rows := sqlmock.NewRows([]string{
 			"plan_code", "window_kind", "account_id", "window_reset_at",
 			"u0", "u1", "t0", "t1", "actual_cost_usd", "distinct_users",
@@ -77,8 +76,7 @@ func TestEstimateDynamicPolicy_FiltersNoisyCappedAndMultiUserSamples(t *testing.
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		rows := sqlmock.NewRows([]string{
 			"plan_code", "window_kind", "account_id", "window_reset_at",
 			"u0", "u1", "t0", "t1", "actual_cost_usd", "distinct_users",
@@ -123,8 +121,7 @@ func TestEstimateDynamicPolicy_FiltersNoisyCappedAndMultiUserSamples(t *testing.
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		rows := sqlmock.NewRows([]string{
 			"plan_code", "window_kind", "account_id", "window_reset_at",
 			"u0", "u1", "t0", "t1", "actual_cost_usd", "distinct_users",
@@ -197,8 +194,7 @@ func TestPublishPolicy_NormalizesPlanCodeCaseAndMatchesCalibration(t *testing.T)
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
 		WithArgs(settingsKey).
 		WillReturnRows(sqlmock.NewRows([]string{"value"}))

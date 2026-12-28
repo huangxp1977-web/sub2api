@@ -20,11 +20,11 @@ import (
 )
 
 type gatewayMessagesClaudeSupply struct {
-	selector              *service.ClaudeSupplySelector
-	newTransports         func([]byte) service.ClaudeSupplyTransports
-	reasoning             bool // reuses identity admission, but not the identity handback marker
-	trace                 *claudeRouteTrace
-	identityTrace         *identityIntakeTrace
+	selector      *service.ClaudeSupplySelector
+	newTransports func([]byte) service.ClaudeSupplyTransports
+	reasoning     bool // reuses identity admission, but not the identity handback marker
+	trace         *claudeRouteTrace
+	identityTrace *identityIntakeTrace
 }
 
 // identityIntakeText checks structure without interpreting the user text.
@@ -163,7 +163,7 @@ func (h *GatewayHandler) handleMessagesClaudeSupply(c *gin.Context, supply *gate
 	transports := supply.newTransports(body)
 	submit := func(selected service.ClaudeSupplyResult, usage service.ClaudeUsage, headers http.Header, requestID string) {
 		account := selected.BillingAccount
-		if (ctx.Err() != nil && !(supply.reasoning && reqStream)) || account == nil || account.ID != selected.AccountID || account.Platform != selected.Platform {
+		if (ctx.Err() != nil && (!supply.reasoning || !reqStream)) || account == nil || account.ID != selected.AccountID || account.Platform != selected.Platform {
 			return
 		}
 		if svg && account.IsAnthropicOAuthOrSetupToken() && account.GetBaseRPM() > 0 {
@@ -280,7 +280,7 @@ func (h *GatewayHandler) handleMessagesClaudeSupply(c *gin.Context, supply *gate
 				switch event {
 				case "content_block_delta":
 					if gjson.GetBytes(copied, "delta.type").Str == "text_delta" {
-						svgTextBuf.WriteString(gjson.GetBytes(copied, "delta.text").Str)
+						_, _ = svgTextBuf.WriteString(gjson.GetBytes(copied, "delta.text").Str)
 					}
 				case "message_delta":
 					if reason := gjson.GetBytes(copied, "delta.stop_reason").Str; reason != "" {
@@ -525,7 +525,7 @@ func messagesClaudeNativeBodyValidated(snapshot service.ClaudeSupplyNativeResult
 		if block.Type != "text" || strings.TrimSpace(block.Text) == "" {
 			return nil, "", ""
 		}
-		joined.WriteString(block.Text)
+		_, _ = joined.WriteString(block.Text)
 	}
 	switch message.StopReason {
 	case "end_turn", "max_tokens", "refusal":

@@ -62,7 +62,7 @@ func TestReasoningNativeStreamOptionalThinking(t *testing.T) {
 			for _, p := range parts {
 				var row map[string]any
 				require.NoError(t, json.Unmarshal([]byte(p), &row))
-				wire.WriteString("event: " + row["type"].(string) + "\ndata: " + p + "\n\n")
+				_, _ = wire.WriteString("event: " + row["type"].(string) + "\ndata: " + p + "\n\n")
 			}
 			var events []string
 			var payload strings.Builder

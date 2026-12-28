@@ -121,7 +121,7 @@ func (c *reasoningClassifier) classify(ctx context.Context, text, instruction st
 	if err != nil {
 		return "", "classifier_unreachable"
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return "", "classifier_http_failure"
 	}

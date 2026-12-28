@@ -140,12 +140,18 @@ func (r *apiKeyRepository) GetByIDForAuth(ctx context.Context, id int64) (*servi
 func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKey) (*service.APIKey, error) {
 	// Ent loads edges separately. Keep the key, group mode and user projection
 	// in one snapshot so concurrent changes cannot mix billing modes.
-	tx, err := r.client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	client := clientFromContext(ctx, r.client)
+	tx, err := client.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, err
+		// Ent's generated BeginTx returns a fresh errors.New(...) instead of
+		// the sentinel dbent.ErrTxStarted, so match its message as well.
+		if !errors.Is(err, dbent.ErrTxStarted) && err.Error() != dbent.ErrTxStarted.Error() {
+			return nil, err
+		}
+	} else {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
 	}
-	defer func() { _ = tx.Rollback() }()
-	client := tx.Client()
 	m, err := client.APIKey.Query().Where(apikey.DeletedAtIsNil(), match).
 		Select(
 			apikey.FieldID,
@@ -271,8 +277,10 @@ func (r *apiKeyRepository) getForAuth(ctx context.Context, match predicate.APIKe
 	if err != nil && !dbent.IsNotFound(err) {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, err
+		}
 	}
 	return apiKeyEntityToService(m), nil
 }

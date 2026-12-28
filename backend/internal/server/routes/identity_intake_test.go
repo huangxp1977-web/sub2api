@@ -362,7 +362,7 @@ func TestIdentityIntakeHTTP(t *testing.T) {
 						if data, ok := strings.CutPrefix(line, "data: "); ok {
 							var event struct{ Delta struct{ Text string } }
 							require.NoError(t, json.Unmarshal([]byte(data), &event))
-							joined.WriteString(event.Delta.Text)
+							_, _ = joined.WriteString(event.Delta.Text)
 						}
 					}
 					text = joined.String()

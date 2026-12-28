@@ -257,10 +257,10 @@ func explainReview413(t *testing.T, db *sql.DB, card Card, scope RequestWindowSc
 				if err == nil {
 					err = rows.Err()
 				}
-				rows.Close()
+				_ = rows.Close()
 			}
 		}
-		tx.Rollback()
+		_ = tx.Rollback()
 		cancel()
 		if err != nil {
 			t.Fatalf("%s retired=%v %s EXPLAIN: %v", x.name, retired, kind, err)

@@ -31,7 +31,7 @@ func TestClaudeSupplyRebindCASChecksAccountAndExpectedValue(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 			repo := NewSettingRepository(client).(*settingRepository)
 			mock.ExpectBegin()
@@ -68,7 +68,7 @@ func TestClaudeSupplyCreateChecksAccountAndInsert(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			client := ent.NewClient(ent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 			repo := NewSettingRepository(client).(*settingRepository)
 			mock.ExpectBegin()

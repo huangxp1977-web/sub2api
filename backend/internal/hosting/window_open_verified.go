@@ -32,8 +32,7 @@ func openVerifiedCurrentWindow(ctx context.Context, db *sql.DB, userID, cardID i
 	if err != nil {
 		return windowOpenVerifiedResult{}, err
 	}
-	defer tx.Rollback()
-
+	defer func() { _ = tx.Rollback() }()
 	// Unlike row locks, these locks also protect the empty native range and
 	// missing attribution rows from concurrent inserts. Serialize window DML
 	// as well, including legacy writers that do not take a per-card lock.

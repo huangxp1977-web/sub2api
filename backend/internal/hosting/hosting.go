@@ -94,37 +94,37 @@ type PolicyVersion struct {
 
 // Event is the unified window-trigger event (spec 593 4.1).
 type Event struct {
-	EventID    string     `json:"event_id"`
-	SourceType SourceType `json:"source_type"`
-	CardID     int64      `json:"card_id"`
-	WindowKind WindowKind `json:"window_kind"` // one kind per event; "both" handled by two events
-	EventTime  time.Time  `json:"event_time"`
-	ResetAt    *time.Time `json:"reset_at,omitempty"` // official events only
-	EvidenceRef string    `json:"evidence_ref"`
-	RuleVersion string    `json:"rule_version"`
+	EventID     string     `json:"event_id"`
+	SourceType  SourceType `json:"source_type"`
+	CardID      int64      `json:"card_id"`
+	WindowKind  WindowKind `json:"window_kind"` // one kind per event; "both" handled by two events
+	EventTime   time.Time  `json:"event_time"`
+	ResetAt     *time.Time `json:"reset_at,omitempty"` // official events only
+	EvidenceRef string     `json:"evidence_ref"`
+	RuleVersion string     `json:"rule_version"`
 }
 
 // WindowResult reports what EnsureCardWindows did.
 type WindowResult struct {
-	EventID    string `json:"event_id"`
-	CardID     int64  `json:"card_id"`
+	EventID    string     `json:"event_id"`
+	CardID     int64      `json:"card_id"`
 	WindowKind WindowKind `json:"window_kind"`
-	Created    int    `json:"created"`
-	Reused     int    `json:"reused"`
-	Conflicts  int    `json:"conflicts"`
-	Pending    int    `json:"pending"`
+	Created    int        `json:"created"`
+	Reused     int        `json:"reused"`
+	Conflicts  int        `json:"conflicts"`
+	Pending    int        `json:"pending"`
 }
 
 // Admission is the pre-request per-card quota check (spec 593 6.3).
 type Admission struct {
-	CardID   int64         `json:"card_id"`
-	Expired  bool          `json:"expired"`
-	ExpiresAt *time.Time   `json:"expires_at,omitempty"`
-	Allowed  bool          `json:"allowed"`
-	Blocked  []BlockReason `json:"blocked,omitempty"`
-	FiveHour *WindowState  `json:"five_hour,omitempty"`
-	SevenDay *WindowState  `json:"seven_day,omitempty"`
-	PendingReasons []string `json:"pending_reasons,omitempty"`
+	CardID         int64         `json:"card_id"`
+	Expired        bool          `json:"expired"`
+	ExpiresAt      *time.Time    `json:"expires_at,omitempty"`
+	Allowed        bool          `json:"allowed"`
+	Blocked        []BlockReason `json:"blocked,omitempty"`
+	FiveHour       *WindowState  `json:"five_hour,omitempty"`
+	SevenDay       *WindowState  `json:"seven_day,omitempty"`
+	PendingReasons []string      `json:"pending_reasons,omitempty"`
 }
 
 // BlockReason identifies the gate that refused the next request.
@@ -141,25 +141,25 @@ const (
 
 // WindowState is the live state of one window on a card.
 type WindowState struct {
-	Kind          WindowKind `json:"kind"`
-	StartsAt      time.Time  `json:"starts_at"`
-	EndsAt        time.Time  `json:"ends_at"`
-	CapacityUSD   *float64   `json:"capacity_usd,omitempty"`
-	UsedUSD       float64    `json:"used_usd"`
-	RemainingUSD  float64    `json:"remaining_usd"`
-	Coverage      CoverageStatus `json:"coverage"`
-	Pending       bool       `json:"pending"`
+	Kind         WindowKind     `json:"kind"`
+	StartsAt     time.Time      `json:"starts_at"`
+	EndsAt       time.Time      `json:"ends_at"`
+	CapacityUSD  *float64       `json:"capacity_usd,omitempty"`
+	UsedUSD      float64        `json:"used_usd"`
+	RemainingUSD float64        `json:"remaining_usd"`
+	Coverage     CoverageStatus `json:"coverage"`
+	Pending      bool           `json:"pending"`
 }
 
 var (
-	ErrCardNotFound      = errors.New("hosting card not found")
-	ErrCardExpired       = errors.New("hosting card expired")
-	ErrAttributionConflict = errors.New("hosting attribution conflict")
-	ErrWindowConflict    = errors.New("hosting window boundary conflict")
-	ErrWindowAlreadySaved = errors.New("hosting window already exists with same boundary")
-	ErrNoPolicy          = errors.New("no quota policy version applies")
+	ErrCardNotFound           = errors.New("hosting card not found")
+	ErrCardExpired            = errors.New("hosting card expired")
+	ErrAttributionConflict    = errors.New("hosting attribution conflict")
+	ErrWindowConflict         = errors.New("hosting window boundary conflict")
+	ErrWindowAlreadySaved     = errors.New("hosting window already exists with same boundary")
+	ErrNoPolicy               = errors.New("no quota policy version applies")
 	ErrUsageNotInCardInterval = errors.New("usage not in card effective interval")
-	ErrInvalidEvent      = errors.New("invalid window event")
+	ErrInvalidEvent           = errors.New("invalid window event")
 )
 
 // BeijingLocation is the fixed Asia/Shanghai offset; the deployment uses
@@ -168,8 +168,10 @@ var (
 var BeijingLocation = time.FixedZone("Asia/Shanghai", 8*3600)
 
 // BeijingCalendarMonthExpiry computes
-//   expires_at = (effective_at AT TIME ZONE 'Asia/Shanghai' + interval '1 month')
-//                AT TIME ZONE 'Asia/Shanghai'
+//
+//	expires_at = (effective_at AT TIME ZONE 'Asia/Shanghai' + interval '1 month')
+//	             AT TIME ZONE 'Asia/Shanghai'
+//
 // PostgreSQL clamps the day-of-month to the target month length (Jan 31
 // + 1 month = Feb 28/29). The half-open validity is [effective_at, expires_at).
 func BeijingCalendarMonthExpiry(effective time.Time) time.Time {

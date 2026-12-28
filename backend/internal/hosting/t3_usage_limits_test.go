@@ -42,8 +42,7 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	expPast := now.Add(-time.Minute)
@@ -189,8 +188,7 @@ func TestReadUserT3UsageLimits_PartialWindowClampingAndEmptySlice(t *testing.T) 
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(88)).
 			WillReturnRows(sqlmock.NewRows([]string{
@@ -247,8 +245,7 @@ func TestReadUserT3UsageLimits_PartialWindowClampingAndEmptySlice(t *testing.T) 
 		if err != nil {
 			t.Fatalf("sqlmock.New: %v", err)
 		}
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		mock.ExpectQuery(`SELECT .* FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
 			WithArgs(int64(89)).
 			WillReturnRows(sqlmock.NewRows([]string{
@@ -338,8 +335,7 @@ func TestReadUserT3UsageLimits_RejectsInvalidUserAndPropagatesDBError(t *testing
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
-
+	defer func() { _ = db.Close() }()
 	if _, err := NewRuntime(db).ReadUserT3UsageLimits(context.Background(), 0, now); err == nil {
 		t.Fatalf("expected error on userID=0")
 	}

@@ -407,7 +407,7 @@ func cardCurrentFlags(t *testing.T, ctx context.Context, db *sql.DB, userID int6
 	t.Helper()
 	rows, err := db.QueryContext(ctx, `SELECT card_id, is_current FROM hosting.card WHERE user_id=$1 ORDER BY ordinal`, userID)
 	require.NoError(t, err)
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	out := make(map[int64]bool)
 	for rows.Next() {
 		var cid int64

@@ -66,8 +66,7 @@ func reconcileWindowEvidence(ctx context.Context, db *sql.DB, userID, cardID int
 	if err != nil {
 		return windowEvidenceReport{}, err
 	}
-	defer tx.Rollback()
-
+	defer func() { _ = tx.Rollback() }()
 	card := Card{CardID: cardID, UserID: userID}
 	var expires sql.NullTime
 	var txTime time.Time

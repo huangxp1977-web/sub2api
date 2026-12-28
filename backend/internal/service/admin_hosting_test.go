@@ -38,8 +38,7 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 	t.Run("jan 31 clamps to feb 28 in Beijing time, increments ordinal, and defaults plan_code", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		userRepo := &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}}
 		svc := &adminServiceImpl{
 			userRepo:       userRepo,
@@ -95,8 +94,7 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 	t.Run("active card with set_current marks card current inside tx", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		userRepo := &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}}
 		svc := &adminServiceImpl{
 			userRepo:       userRepo,
@@ -148,8 +146,7 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 	t.Run("rejects set_current on future or expired card before touching DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 		now := time.Now().UTC()
 
@@ -179,8 +176,7 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 	t.Run("validation rejects invalid inputs before touching DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 		now := time.Now().UTC()
 
@@ -201,8 +197,7 @@ func TestAdminHosting_PublishAndListPolicies(t *testing.T) {
 	t.Run("publishes default plan policy and reads it back", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 		eff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 		pub := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
@@ -255,8 +250,7 @@ func TestAdminHosting_PublishAndListPolicies(t *testing.T) {
 	t.Run("rejects non-positive capacities, non-finite values, or empty evidence_ref with 400", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 		cases := []PublishHostingPolicyInput{
 			{PlanCode: "default", Capacity5hUSD: 0, Capacity7dUSD: 200, EvidenceRef: "ev"},
@@ -320,8 +314,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 	t.Run("promotes pending attribution to assigned and opens covering 5h/7d windows", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
 		mock.ExpectBegin()
@@ -370,8 +363,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 	t.Run("uses admitted_at from matching hosting_record_v1 intent across expiry and opens covering windows", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 		admittedAt := exp.Add(-30 * time.Second).UTC()
 		lateCreatedAt := exp.Add(15 * time.Second).UTC()
@@ -417,8 +409,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 	t.Run("rolls back and returns 409 when policy missing prevents covering windows", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
 		mock.ExpectBegin()
@@ -468,8 +459,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 	t.Run("rolls back and returns 409 when unresolvable window overlap prevents alignment", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
 		mock.ExpectBegin()
@@ -587,8 +577,7 @@ func TestAdminHosting_ResolvePendingAttribution(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
-				defer db.Close()
-
+				defer func() { _ = db.Close() }()
 				svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 				tc.setup(mock)
 
@@ -613,8 +602,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 	t.Run("converts subscription anthropic group in place preserving portal_key_hidden and user_subscriptions", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		groupRepo := newHostingIsolationGroupRepo(&Group{
 			ID:               200,
 			Name:             "sub-group-1",
@@ -681,8 +669,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 	t.Run("rejects non-anthropic group without mutating DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		cacheSpy := &hostingCacheInvalidatorSpy{}
 		svc := &adminServiceImpl{authCacheInvalidator: cacheSpy, hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
@@ -704,8 +691,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 	t.Run("rejects group referenced as fallback target without mutating DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		cacheSpy := &hostingCacheInvalidatorSpy{}
 		svc := &adminServiceImpl{authCacheInvalidator: cacheSpy, hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
@@ -730,8 +716,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 	t.Run("rejects user without valid hosting card without mutating DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		cacheSpy := &hostingCacheInvalidatorSpy{}
 		svc := &adminServiceImpl{authCacheInvalidator: cacheSpy, hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
@@ -763,8 +748,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 	t.Run("rejects when target or existing allowed user already has another active hosting group", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		cacheSpy := &hostingCacheInvalidatorSpy{}
 		svc := &adminServiceImpl{authCacheInvalidator: cacheSpy, hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 
@@ -809,8 +793,7 @@ func TestAdminHosting_ConvertGroupToHosting_InPlaceSuccessAndGuards(t *testing.T
 			t.Run(tc.name, func(t *testing.T) {
 				db, mock, err := sqlmock.New()
 				require.NoError(t, err)
-				defer db.Close()
-
+				defer func() { _ = db.Close() }()
 				svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
 				mock.ExpectBegin()
 				mock.ExpectQuery(`SELECT id, platform, status, subscription_type FROM groups WHERE id = \$1 AND deleted_at IS NULL FOR UPDATE`).
@@ -890,8 +873,7 @@ func TestAdminGroup_UpdateGroup_HostingTransitionGuards(t *testing.T) {
 	t.Run("rejects standard to hosting when referenced as fallback with 409", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		stdGroup := &Group{
 			ID:               302,
 			Name:             "std-group",
@@ -926,8 +908,7 @@ func TestAdminGroup_UpdateGroup_HostingTransitionGuards(t *testing.T) {
 	t.Run("rejects inactive to active hosting group when a holder already has another active hosting group", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		inactiveHosting := &Group{
 			ID:               303,
 			Name:             "hosting-inactive",
@@ -969,8 +950,7 @@ func TestAdminGroup_UpdateGroup_HostingTransitionGuards(t *testing.T) {
 	t.Run("allows standard to hosting activation when guards pass and clears peak rate fields", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
-		defer db.Close()
-
+		defer func() { _ = db.Close() }()
 		stdGroup := &Group{
 			ID:                 304,
 			Name:               "std-to-hosting",

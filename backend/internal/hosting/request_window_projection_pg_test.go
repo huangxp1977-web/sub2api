@@ -11,7 +11,7 @@ import (
 
 func TestPreviewRequestWindowsEmptyAndExpiryPG(t *testing.T) {
 	db, ctx, rt, now, card := seedVerifiedOpenCardWithExpiry(t, 30*time.Minute)
-	publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, card.EffectiveAt, 30)
+	publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, card.EffectiveAt, 30)
 	scope := previewFixtureScope(card.UserID)
 	start := card.EffectiveAt.Add(4 * Period5h)
 	// This unassigned row is precisely outside the term, but inside both cycles.
@@ -43,8 +43,8 @@ func TestPreviewRequestWindowsFromIndependentPredecessorsPG(t *testing.T) {
 	week := insertPreviewWindow(t, ctx, rt, card, Window7d, card.EffectiveAt, weekTail, CoverageVerified, 50)
 	// The two newly calculated starts choose policy independently. The 7d
 	// window doesn't reprice when the publication applies to a later 5h start.
-	publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, card.EffectiveAt, 30)
-	publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, now.Add(-time.Hour), 40)
+	publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, card.EffectiveAt, 30)
+	publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, now.Add(-time.Hour), 40)
 	firstFive := fiveTail.Add(2 * Period5h)
 	previewAssign(t, ctx, rt, card, weekTail, seedPreviewUsage(t, db, ctx, scope, 1, weekTail, 3))
 	previewAssign(t, ctx, rt, card, firstFive, seedPreviewUsage(t, db, ctx, scope, 1, firstFive, 5))
@@ -72,8 +72,8 @@ func TestPreviewRequestWindowsExactScopeAndLockedCapacityPG(t *testing.T) {
 	scope := previewFixtureScope(card.UserID)
 	start := now.Add(-time.Hour)
 	stored := insertPreviewWindow(t, ctx, rt, card, Window5h, start, start.Add(Period5h), CoverageVerified, 17)
-	publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, card.EffectiveAt, 30)
-	publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, start, 45)
+	publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, card.EffectiveAt, 30)
+	publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, start, 45)
 	other, err := rt.CreateCard(ctx, Card{UserID: card.UserID, Ordinal: 2, EffectiveAt: start, ExpiresAt: card.ExpiresAt,
 		EvidenceRef: "t:projection:other-card"})
 	if err != nil {
@@ -147,14 +147,14 @@ func TestPreviewRequestWindowsBoundaryAndPolicyPendingPG(t *testing.T) {
 			switch tc.name {
 			case "missing plan policy":
 				// Other plans in settings must not provide a fallback.
-				publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode+"-other", card.EffectiveAt, 30)
+				publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode+"-other", card.EffectiveAt, 30)
 			case "nil plan falls back to default policy":
 				if _, err := db.ExecContext(ctx, `UPDATE hosting.card SET plan_code=NULL WHERE card_id=$1`, card.CardID); err != nil {
 					t.Fatal(err)
 				}
-				publishPreviewPolicy(t, db, ctx, rt,"default", card.EffectiveAt.Add(time.Microsecond), 30)
+				publishPreviewPolicy(t, db, ctx, rt, "default", card.EffectiveAt.Add(time.Microsecond), 30)
 			default:
-				publishPreviewPolicy(t, db, ctx, rt,*card.PlanCode, card.EffectiveAt, 30)
+				publishPreviewPolicy(t, db, ctx, rt, *card.PlanCode, card.EffectiveAt, 30)
 			}
 			switch tc.name {
 			case "unverified predecessor":

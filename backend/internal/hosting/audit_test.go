@@ -35,7 +35,7 @@ func TestAuditHostingData_FlagsTermPlanWindowAndAttributionIssues(t *testing.T) 
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	now := time.Date(2026, 12, 15, 8, 0, 0, 0, time.UTC)
 	decStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -192,7 +192,7 @@ func TestAuditHostingData_CleanDatasetProducesZeroBlockingErrorsAndAccurateActua
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Card 1: 2026-12-01 00:00+08 -> 2027-01-01 00:00+08
 	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
@@ -271,7 +271,7 @@ func TestAuditHostingData_RejectsNilRuntimeAndPropagatesQueryError(t *testing.T)
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	wantErr := errors.New("boom")
 	mock.ExpectQuery(`(?s)FROM\s+hosting\.card\b`).WillReturnError(wantErr)
@@ -288,7 +288,7 @@ func TestAuditHostingData_ValidLateSettledEvidencePassesAndCountsInSummary(t *te
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	// Card 1: 2026-12-01 00:00+08 -> 2027-01-01 00:00+08
 	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
@@ -349,7 +349,7 @@ func TestAuditHostingData_InvalidLateSettledEvidenceFlaggedOutsideCardTerm(t *te
 	if err != nil {
 		t.Fatalf("sqlmock.New: %v", err)
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	c1Eff := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
 	c1Exp := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC)

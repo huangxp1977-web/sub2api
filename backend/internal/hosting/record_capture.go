@@ -60,7 +60,7 @@ func CaptureRecordCard(ctx context.Context, db *sql.DB, scope RequestWindowScope
 	if err != nil {
 		return RequestAdmission{}, "", err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	status, at, err := RecordIdentity(ctx, tx, scope, keyID, accountID)
 	if err != nil || status != RecordMatched {
 		return RequestAdmission{}, status, err

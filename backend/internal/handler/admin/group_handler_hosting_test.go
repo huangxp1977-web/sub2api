@@ -308,7 +308,9 @@ func TestGroupHandlerHosting_UserBindingOnCreateUpdateAndGet(t *testing.T) {
 		svc := service.NewAdminService(
 			nil, nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		)
-		svc.(interface{ SetPrimaryDB(*sql.DB) }).SetPrimaryDB(db)
+		dbSetter, ok := svc.(interface{ SetPrimaryDB(*sql.DB) })
+		require.True(t, ok)
+		dbSetter.SetPrimaryDB(db)
 		r := gin.New()
 		h := NewGroupHandler(svc, nil, nil)
 		r.POST("/admin/groups", h.Create)

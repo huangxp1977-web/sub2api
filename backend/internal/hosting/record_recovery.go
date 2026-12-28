@@ -84,7 +84,7 @@ func CheckpointCommittedUsage(ctx context.Context, db *sql.DB, scope RequestWind
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, recordCheckpointTimeouts+`; SET LOCAL synchronous_commit = on`); err != nil {
 		return err
 	}
@@ -107,7 +107,7 @@ func CheckpointNativeRecordUsage(ctx context.Context, db *sql.DB, scope RequestW
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, recordCheckpointTimeouts+`; SET LOCAL synchronous_commit = on`); err != nil {
 		return "", err
 	}
