@@ -80,8 +80,8 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 	mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
 		WithArgs(int64(77)).
 		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
-			AddRow(int64(7702), "c2@example.com").
-			AddRow(int64(7703), "c3@example.com"))
+			AddRow(int64(7702), "maple.brook@gmail.com").
+			AddRow(int64(7703), "non-email-placeholder"))
 
 	// Card 102 (ordinal=2): active verified 5h and 7d windows.
 	win5hStart := now.Add(-3 * time.Hour)
@@ -138,8 +138,8 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 		t.Fatalf("len(accounts) = %d, want 2: %+v", len(got), got)
 	}
 
-	// Card 2 (visible #1)
-	if got[0].ID != T3OpaqueCardID(102) || got[0].Label != "Claude 卡 1" {
+	// Card 2 (visible #1, valid email -> masked email label)
+	if got[0].ID != T3OpaqueCardID(102) || got[0].Label != "ma***@gmail.com" {
 		t.Fatalf("account[0] = %+v", got[0])
 	}
 	if len(got[0].Windows) != 2 {
@@ -154,7 +154,7 @@ func TestReadUserT3UsageLimits_ActiveVerifiedAndIdle1AWindows(t *testing.T) {
 		t.Fatalf("unexpected 7d window: %+v", w7)
 	}
 
-	// Card 3 (idle 1A, visible #2)
+	// Card 3 (idle 1A, visible #2, non-email -> fallback "Claude 卡 2")
 	if got[1].ID != T3OpaqueCardID(103) || got[1].Label != "Claude 卡 2" {
 		t.Fatalf("account[1] = %+v", got[1])
 	}
@@ -229,6 +229,9 @@ func TestReadUserT3UsageLimits_PartialWindowClampingAndEmptySlice(t *testing.T) 
 		}
 		if len(got) != 1 || len(got[0].Windows) != 1 {
 			t.Fatalf("want 1 account with 1 verified window, got %+v", got)
+		}
+		if got[0].Label != "p8***@example.com" {
+			t.Fatalf("account[0].Label = %q, want p8***@example.com", got[0].Label)
 		}
 		w := got[0].Windows[0]
 		if w.ID != "five_hour" || w.UsedPercent != 100 || w.ResetsAt == nil || *w.ResetsAt != w5e.UTC().Format(time.RFC3339) {
