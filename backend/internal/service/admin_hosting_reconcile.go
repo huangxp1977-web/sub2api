@@ -359,7 +359,13 @@ func populateHostingOverviewCards(
 		}()
 	}
 	wg.Wait()
-	return firstErr
+	if firstErr != nil {
+		return firstErr
+	}
+	if err := runCtx.Err(); err != nil {
+		return err
+	}
+	return nil
 }
 
 // GetHostingUserDetail returns a read-only reconciliation view for one hosting user.

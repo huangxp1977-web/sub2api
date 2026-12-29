@@ -472,4 +472,21 @@ func TestPopulateHostingOverviewCards_BoundedConcurrencyAndErrorCancel(t *testin
 		require.ErrorIs(t, err, boom)
 		require.GreaterOrEqual(t, atomic.LoadInt64(&sawCancel), int64(1))
 	})
+
+	t.Run("returns_parent_context_error_when_canceled_before_reading", func(t *testing.T) {
+		items := make([]HostingOverviewItem, 4)
+		for i := range items {
+			items[i] = HostingOverviewItem{UserID: int64(i + 1), CardCount: 1, Cards: []hosting.PortalCard{}}
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var calls int64
+		err := populateHostingOverviewCards(canceledCtx, items, func(_ context.Context, _ int64) ([]hosting.PortalCard, error) {
+			atomic.AddInt64(&calls, 1)
+			return []hosting.PortalCard{}, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int64(0), atomic.LoadInt64(&calls))
+	})
 }
