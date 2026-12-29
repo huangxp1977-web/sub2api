@@ -184,6 +184,53 @@ func TestHostingHandler_IssueCard(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, badRec.Code)
 }
 
+func TestHostingHandler_IssueCard_ForwardsModeAndPlaceholderName(t *testing.T) {
+	eff := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	exp := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	plan := "pro"
+	boundID := int64(808)
+	stub := &hostingHandlerAdminStub{
+		stubAdminService: newStubAdminService(),
+		issueCardResp: &hosting.Card{
+			CardID:         20,
+			UserID:         7,
+			Ordinal:        2,
+			PlanCode:       &plan,
+			EffectiveAt:    eff,
+			ExpiresAt:      &exp,
+			EvidenceRef:    "manual:admin:42:test",
+			BoundAccountID: &boundID,
+		},
+	}
+	r := setupHostingHandlerRouter(stub)
+
+	addReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/hosting/cards", bytes.NewBufferString(
+		`{"user_id":7,"mode":"add_seat","placeholder_name":"alex.smith123@gmail.com","effective_at":"2026-02-01T00:00:00Z","plan_code":"pro"}`,
+	))
+	addReq.Header.Set("Content-Type", "application/json")
+	addRec := httptest.NewRecorder()
+	r.ServeHTTP(addRec, addReq)
+	require.Equal(t, http.StatusOK, addRec.Code, addRec.Body.String())
+	require.NotNil(t, stub.lastIssueInput)
+	require.Equal(t, service.IssueHostingCardModeAddSeat, stub.lastIssueInput.Mode)
+	require.Equal(t, "alex.smith123@gmail.com", stub.lastIssueInput.PlaceholderName)
+	require.Nil(t, stub.lastIssueInput.BoundAccountID)
+
+	stub.lastIssueInput = nil
+	renewReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/hosting/cards", bytes.NewBufferString(
+		`{"user_id":7,"mode":"renew","bound_account_id":808,"effective_at":"2026-02-01T00:00:00Z","plan_code":"pro","set_current":false}`,
+	))
+	renewReq.Header.Set("Content-Type", "application/json")
+	renewRec := httptest.NewRecorder()
+	r.ServeHTTP(renewRec, renewReq)
+	require.Equal(t, http.StatusOK, renewRec.Code, renewRec.Body.String())
+	require.NotNil(t, stub.lastIssueInput)
+	require.Equal(t, service.IssueHostingCardModeRenew, stub.lastIssueInput.Mode)
+	require.NotNil(t, stub.lastIssueInput.BoundAccountID)
+	require.Equal(t, int64(808), *stub.lastIssueInput.BoundAccountID)
+	require.Empty(t, stub.lastIssueInput.PlaceholderName)
+}
+
 func TestHostingHandler_ListCards(t *testing.T) {
 	cap5 := 30.0
 	stub := &hostingHandlerAdminStub{
