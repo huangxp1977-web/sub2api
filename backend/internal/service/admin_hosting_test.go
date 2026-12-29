@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -1037,6 +1038,348 @@ func TestAdminGroup_UpdateGroup_HostingTransitionGuards(t *testing.T) {
 		require.Empty(t, updated.PeakEnd)
 		require.Equal(t, 1.0, updated.PeakRateMultiplier)
 		require.NotNil(t, repo.updated)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestAdminService_IssueHostingCard_InvalidModesAndCrossFields(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	svc := &adminServiceImpl{hostingRuntime: hosting.NewRuntime(db), primaryDB: db}
+	now := time.Now().UTC()
+	boundID := int64(501)
+	zeroID := int64(0)
+
+	// Unknown mode
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:      7,
+		EffectiveAt: now,
+		Mode:        "unknown",
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+	require.Equal(t, "INVALID_ISSUE_MODE", infraerrors.Reason(err))
+
+	// add_seat must not pass bound_account_id
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:         7,
+		EffectiveAt:    now,
+		Mode:           IssueHostingCardModeAddSeat,
+		BoundAccountID: &boundID,
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+
+	// add_seat placeholder_name > 100 chars
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:          7,
+		EffectiveAt:     now,
+		Mode:            IssueHostingCardModeAddSeat,
+		PlaceholderName: strings.Repeat("a", 101),
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+
+	// add_seat placeholder_name with control char
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:          7,
+		EffectiveAt:     now,
+		Mode:            IssueHostingCardModeAddSeat,
+		PlaceholderName: "bad\nname@gmail.com",
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+
+	// renew missing bound_account_id
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:      7,
+		EffectiveAt: now,
+		Mode:        IssueHostingCardModeRenew,
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+	require.Equal(t, "BOUND_ACCOUNT_REQUIRED", infraerrors.Reason(err))
+
+	// renew non-positive bound_account_id
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:         7,
+		EffectiveAt:    now,
+		Mode:           IssueHostingCardModeRenew,
+		BoundAccountID: &zeroID,
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+	require.Equal(t, "BOUND_ACCOUNT_REQUIRED", infraerrors.Reason(err))
+
+	// renew with placeholder_name
+	_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+		UserID:          7,
+		EffectiveAt:     now,
+		Mode:            IssueHostingCardModeRenew,
+		BoundAccountID:  &boundID,
+		PlaceholderName: "alex@gmail.com",
+	})
+	require.Equal(t, 400, infraerrors.Code(err))
+
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAdminService_IssueHostingCard_AddSeat_ManualAndAutoPlaceholder(t *testing.T) {
+	t.Run("manual placeholder creates disabled Pro account, binds to active hosting group, and issues 1 card", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+		wantExp := hosting.BeijingCalendarMonthExpiry(eff)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT g\.id\s+FROM public\.groups g\s+JOIN public\.user_allowed_groups uag`).
+			WithArgs(int64(7), SubscriptionTypeHosting, StatusActive).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(88)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.accounts WHERE lower\(name\) = lower\(\$1\) AND deleted_at IS NULL\s*\)`).
+			WithArgs("Custom.Seat01@gmail.com").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`(?s)INSERT INTO public\.accounts.*VALUES.*RETURNING id`).
+			WithArgs("Custom.Seat01@gmail.com", PlatformAnthropic, AccountTypeOAuth, `{"placeholder":true,"plan_type":"pro"}`, `{}`, 10, 1, StatusActive, false).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(901)))
+		mock.ExpectExec(`(?s)INSERT INTO public\.account_groups \(account_id, group_id, priority\)\s+VALUES \(\$1, \$2, 1\)`).
+			WithArgs(int64(901), int64(88)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WithArgs(int64(7), 1).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`INSERT INTO hosting\.card`).
+			WithArgs(int64(7), 1, "pro", eff, &wantExp, sqlmock.AnyArg(), int64(901)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(55)))
+		mock.ExpectCommit()
+
+		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:          7,
+			EffectiveAt:     eff,
+			PlanCode:        "pro",
+			Mode:            IssueHostingCardModeAddSeat,
+			PlaceholderName: "  Custom.Seat01@gmail.com  ",
+			ActorAdminID:    42,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(55), card.CardID)
+		require.NotNil(t, card.BoundAccountID)
+		require.Equal(t, int64(901), *card.BoundAccountID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("duplicate manual placeholder name (case-insensitive) returns 409", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT g\.id\s+FROM public\.groups g\s+JOIN public\.user_allowed_groups uag`).
+			WithArgs(int64(7), SubscriptionTypeHosting, StatusActive).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(88)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.accounts WHERE lower\(name\) = lower\(\$1\) AND deleted_at IS NULL\s*\)`).
+			WithArgs("Alex.Smith123@gmail.com").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectRollback()
+
+		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:          7,
+			EffectiveAt:     eff,
+			Mode:            IssueHostingCardModeAddSeat,
+			PlaceholderName: "Alex.Smith123@gmail.com",
+		})
+		require.Error(t, err)
+		require.Equal(t, 409, infraerrors.Code(err))
+		require.Equal(t, "PLACEHOLDER_ACCOUNT_EXISTS", infraerrors.Reason(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("blank placeholder name auto-generates natural gmail and rejects missing hosting group", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT g\.id\s+FROM public\.groups g\s+JOIN public\.user_allowed_groups uag`).
+			WithArgs(int64(7), SubscriptionTypeHosting, StatusActive).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectRollback()
+
+		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:      7,
+			EffectiveAt: eff,
+			Mode:        IssueHostingCardModeAddSeat,
+		})
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "HOSTING_GROUP_REQUIRED", infraerrors.Reason(err))
+		require.NoError(t, mock.ExpectationsWereMet())
+
+		// Also verify generated email pattern directly.
+		gen, genErr := generateNaturalPlaceholderEmail()
+		require.NoError(t, genErr)
+		require.Regexp(t, `^[a-z]+\.?[a-z]+[0-9]{2,4}@gmail\.com$`, gen)
+	})
+
+	t.Run("blank placeholder name retries on collision and commits generated seat and 1 card", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+		wantExp := hosting.BeijingCalendarMonthExpiry(eff)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT g\.id\s+FROM public\.groups g\s+JOIN public\.user_allowed_groups uag`).
+			WithArgs(int64(7), SubscriptionTypeHosting, StatusActive).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(88)))
+		// First generated candidate collides, second succeeds.
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.accounts WHERE lower\(name\) = lower\(\$1\) AND deleted_at IS NULL\s*\)`).
+			WithArgs(sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1 FROM public\.accounts WHERE lower\(name\) = lower\(\$1\) AND deleted_at IS NULL\s*\)`).
+			WithArgs(sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectQuery(`(?s)INSERT INTO public\.accounts.*VALUES.*RETURNING id`).
+			WithArgs(sqlmock.AnyArg(), PlatformAnthropic, AccountTypeOAuth, `{"placeholder":true,"plan_type":"pro"}`, `{}`, 10, 1, StatusActive, false).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(902)))
+		mock.ExpectExec(`(?s)INSERT INTO public\.account_groups \(account_id, group_id, priority\)\s+VALUES \(\$1, \$2, 1\)`).
+			WithArgs(int64(902), int64(88)).
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WithArgs(int64(7), 1).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`INSERT INTO hosting\.card`).
+			WithArgs(int64(7), 1, "pro", eff, &wantExp, sqlmock.AnyArg(), int64(902)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(56)))
+		mock.ExpectCommit()
+
+		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:       7,
+			EffectiveAt:  eff,
+			PlanCode:     "pro",
+			Mode:         IssueHostingCardModeAddSeat,
+			ActorAdminID: 42,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(56), card.CardID)
+		require.NotNil(t, card.BoundAccountID)
+		require.Equal(t, int64(902), *card.BoundAccountID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestAdminService_IssueHostingCard_Renew_ValidatesActiveHostingGroupMembership(t *testing.T) {
+	t.Run("renews existing native Claude account in user's active hosting group", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		wantExp := hosting.BeijingCalendarMonthExpiry(eff)
+		boundID := int64(502)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1\s+FROM public\.accounts a\s+JOIN public\.account_groups ag`).
+			WithArgs(int64(502), int64(7), SubscriptionTypeHosting, StatusActive, PlatformAnthropic, AccountTypeOAuth, AccountTypeSetupToken).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WithArgs(int64(7), 1).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`INSERT INTO hosting\.card`).
+			WithArgs(int64(7), 1, "pro", eff, &wantExp, sqlmock.AnyArg(), int64(502)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(66)))
+		mock.ExpectCommit()
+
+		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:         7,
+			EffectiveAt:    eff,
+			PlanCode:       "pro",
+			Mode:           IssueHostingCardModeRenew,
+			BoundAccountID: &boundID,
+			ActorAdminID:   42,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(66), card.CardID)
+		require.NotNil(t, card.BoundAccountID)
+		require.Equal(t, int64(502), *card.BoundAccountID)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("rejects account not in user's active hosting group", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{
+			userRepo:       &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}},
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+		eff := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+		boundID := int64(999)
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`(?s)SELECT EXISTS \(\s*SELECT 1\s+FROM public\.accounts a\s+JOIN public\.account_groups ag`).
+			WithArgs(int64(999), int64(7), SubscriptionTypeHosting, StatusActive, PlatformAnthropic, AccountTypeOAuth, AccountTypeSetupToken).
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		mock.ExpectRollback()
+
+		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:         7,
+			EffectiveAt:    eff,
+			Mode:           IssueHostingCardModeRenew,
+			BoundAccountID: &boundID,
+		})
+		require.Error(t, err)
+		require.Equal(t, 400, infraerrors.Code(err))
+		require.Equal(t, "BOUND_ACCOUNT_NOT_IN_HOSTING_GROUP", infraerrors.Reason(err))
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 }

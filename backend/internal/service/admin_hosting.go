@@ -2,13 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -16,15 +19,44 @@ import (
 	"github.com/lib/pq"
 )
 
+const (
+	// IssueHostingCardModeAddSeat atomically creates a disabled Claude Pro
+	// placeholder account, binds it to the user's active hosting group, and
+	// issues a 1:1 bound hosting card.
+	IssueHostingCardModeAddSeat = "add_seat"
+	// IssueHostingCardModeRenew issues a renewal card bound to an existing
+	// native Claude account in the user's active hosting group.
+	IssueHostingCardModeRenew = "renew"
+)
+
+var (
+	hostingPlaceholderFirstNames = []string{
+		"alex", "emma", "liam", "olivia", "noah", "sophia", "lucas", "mia", "ethan", "ava",
+		"daniel", "emily", "james", "grace", "henry", "chloe", "leo", "zoe", "mason", "hannah",
+		"logan", "lily", "owen", "nora", "jack", "ella", "caleb", "claire", "ryan", "audrey",
+		"nathan", "maya", "aaron", "alice", "david", "lauren", "kevin", "sarah", "jason", "rachel",
+		"brian", "megan", "eric", "julia", "sam", "anna", "ben", "kate", "adam", "leah",
+	}
+	hostingPlaceholderLastNames = []string{
+		"smith", "miller", "clark", "brooks", "turner", "parker", "morris", "wright", "walker", "hall",
+		"allen", "young", "king", "scott", "green", "baker", "adams", "nelson", "carter", "mitchell",
+		"perez", "roberts", "evans", "edwards", "collins", "stewart", "morgan", "cooper", "reed", "bailey",
+		"bell", "murphy", "rivera", "cook", "rogers", "ward", "cox", "howard", "gray", "james",
+		"watson", "kelly", "price", "bennett", "wood", "barnes", "ross", "foster", "cole", "hayes",
+	}
+)
+
 // IssueHostingCardInput represents input for issuing or renewing a hosting card for a user.
 type IssueHostingCardInput struct {
-	UserID         int64
-	EffectiveAt    time.Time
-	EvidenceRef    string
-	PlanCode       string // 可选，默认 "default"
-	SetCurrent     bool
-	BoundAccountID *int64 // 可选；留空时自动沿用当前卡或托管组内活跃 Claude 账号
-	ActorAdminID   int64
+	UserID          int64
+	EffectiveAt     time.Time
+	EvidenceRef     string
+	PlanCode        string // 可选，默认 "default"
+	SetCurrent      bool
+	BoundAccountID  *int64 // 可选；留空时自动沿用当前卡或托管组内活跃 Claude 账号
+	Mode            string // 可选：""（兼容旧行为）| "add_seat" | "renew"
+	PlaceholderName string // 仅 mode="add_seat" 可选；留空自动生成自然 Gmail 占位账号
+	ActorAdminID    int64
 }
 
 // PublishHostingPolicyInput represents input for publishing an append-only hosting quota policy version.
@@ -99,8 +131,36 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 	if planCode == "" {
 		planCode = "default"
 	}
+	mode := strings.TrimSpace(input.Mode)
+	placeholderName := strings.TrimSpace(input.PlaceholderName)
+	switch mode {
+	case "":
+		if placeholderName != "" {
+			return nil, infraerrors.BadRequest("INVALID_PLACEHOLDER_NAME", "placeholder_name is only supported when mode is add_seat")
+		}
+	case IssueHostingCardModeAddSeat:
+		if input.BoundAccountID != nil {
+			return nil, infraerrors.BadRequest("INVALID_BOUND_ACCOUNT_ID", "bound_account_id must not be provided when mode is add_seat")
+		}
+		if err := validateHostingPlaceholderName(placeholderName); err != nil {
+			return nil, err
+		}
+	case IssueHostingCardModeRenew:
+		if placeholderName != "" {
+			return nil, infraerrors.BadRequest("INVALID_PLACEHOLDER_NAME", "placeholder_name must not be provided when mode is renew")
+		}
+		if input.BoundAccountID == nil || *input.BoundAccountID <= 0 {
+			return nil, infraerrors.BadRequest("BOUND_ACCOUNT_REQUIRED", "bound_account_id is required when mode is renew")
+		}
+	default:
+		return nil, infraerrors.BadRequest("INVALID_ISSUE_MODE", "mode must be empty, add_seat, or renew")
+	}
+
 	if s.hostingRuntime == nil && s.primaryDB == nil {
 		return nil, infraerrors.ServiceUnavailable("HOSTING_RUNTIME_UNAVAILABLE", "hosting runtime is not configured")
+	}
+	if mode != "" && s.primaryDB == nil {
+		return nil, infraerrors.ServiceUnavailable("HOSTING_RUNTIME_UNAVAILABLE", "primary database is not configured")
 	}
 	if s.userRepo != nil {
 		if _, err := s.userRepo.GetByID(ctx, input.UserID); err != nil {
@@ -141,8 +201,22 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 			return nil, fmt.Errorf("lock user for hosting card issuance: %w", lockErr)
 		}
 
+		boundAccountID := input.BoundAccountID
+		switch mode {
+		case IssueHostingCardModeAddSeat:
+			newAccountID, seatErr := createPlaceholderAccountForHostingGroup(ctx, tx, input.UserID, placeholderName)
+			if seatErr != nil {
+				return nil, seatErr
+			}
+			boundAccountID = &newAccountID
+		case IssueHostingCardModeRenew:
+			if renewErr := verifyRenewBoundAccount(ctx, tx, input.UserID, *boundAccountID); renewErr != nil {
+				return nil, renewErr
+			}
+		}
+
 		rt := hosting.NewRuntime(tx)
-		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, input.BoundAccountID)
+		created, err = issueCardWithRuntime(ctx, rt, input.UserID, planCode, effectiveAt, expiresAt, evidenceRef, input.SetCurrent, boundAccountID)
 		if err != nil {
 			return nil, err
 		}
@@ -157,9 +231,180 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 	}
 
 	logger.LegacyPrintf("service.admin",
-		"audit: hosting card issued actor_admin_id=%d user_id=%d card_id=%d ordinal=%d plan_code=%s set_current=%t evidence_ref=%q",
-		input.ActorAdminID, created.UserID, created.CardID, created.Ordinal, planCode, created.IsCurrent, evidenceRef)
+		"audit: hosting card issued actor_admin_id=%d user_id=%d card_id=%d ordinal=%d plan_code=%s mode=%s set_current=%t evidence_ref=%q",
+		input.ActorAdminID, created.UserID, created.CardID, created.Ordinal, planCode, mode, created.IsCurrent, evidenceRef)
 	return &created, nil
+}
+
+func validateHostingPlaceholderName(name string) error {
+	if name == "" {
+		return nil
+	}
+	if len(name) > 100 {
+		return infraerrors.BadRequest("INVALID_PLACEHOLDER_NAME", "placeholder_name must be at most 100 characters")
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return infraerrors.BadRequest("INVALID_PLACEHOLDER_NAME", "placeholder_name must not contain control characters")
+		}
+	}
+	return nil
+}
+
+func cryptoRandInt(max int) (int, error) {
+	if max <= 0 {
+		return 0, fmt.Errorf("invalid rand upper bound: %d", max)
+	}
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(max)))
+	if err != nil {
+		return 0, err
+	}
+	return int(n.Int64()), nil
+}
+
+func generateNaturalPlaceholderEmail() (string, error) {
+	fi, err := cryptoRandInt(len(hostingPlaceholderFirstNames))
+	if err != nil {
+		return "", err
+	}
+	li, err := cryptoRandInt(len(hostingPlaceholderLastNames))
+	if err != nil {
+		return "", err
+	}
+	sepIdx, err := cryptoRandInt(2)
+	if err != nil {
+		return "", err
+	}
+	sep := ""
+	if sepIdx == 0 {
+		sep = "."
+	}
+	digitsLenIdx, err := cryptoRandInt(3)
+	if err != nil {
+		return "", err
+	}
+	digitsLen := 2 + digitsLenIdx
+	low := 1
+	for i := 1; i < digitsLen; i++ {
+		low *= 10
+	}
+	offset, err := cryptoRandInt(9 * low)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s%s%s%d@gmail.com", hostingPlaceholderFirstNames[fi], sep, hostingPlaceholderLastNames[li], low+offset), nil
+}
+
+func createPlaceholderAccountForHostingGroup(ctx context.Context, tx *sql.Tx, userID int64, requestedName string) (int64, error) {
+	var hostingGroupID int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT g.id
+		FROM public.groups g
+		JOIN public.user_allowed_groups uag ON uag.group_id = g.id
+		WHERE uag.user_id = $1
+		  AND g.subscription_type = $2
+		  AND g.status = $3
+		  AND g.deleted_at IS NULL
+		ORDER BY g.id ASC
+		LIMIT 1`,
+		userID, SubscriptionTypeHosting, StatusActive,
+	).Scan(&hostingGroupID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, infraerrors.BadRequest("HOSTING_GROUP_REQUIRED", "user does not have an active hosting group")
+		}
+		return 0, fmt.Errorf("lookup active hosting group for user %d: %w", userID, err)
+	}
+
+	resolvedName := requestedName
+	if resolvedName != "" {
+		var exists bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM public.accounts WHERE lower(name) = lower($1) AND deleted_at IS NULL)`,
+			resolvedName,
+		).Scan(&exists); err != nil {
+			return 0, fmt.Errorf("check placeholder account uniqueness: %w", err)
+		}
+		if exists {
+			return 0, infraerrors.Conflict("PLACEHOLDER_ACCOUNT_EXISTS", "placeholder account name already exists")
+		}
+	} else {
+		const maxAttempts = 12
+		for attempt := 0; attempt < maxAttempts; attempt++ {
+			candidate, genErr := generateNaturalPlaceholderEmail()
+			if genErr != nil {
+				return 0, fmt.Errorf("generate placeholder email: %w", genErr)
+			}
+			var exists bool
+			if err := tx.QueryRowContext(ctx,
+				`SELECT EXISTS (SELECT 1 FROM public.accounts WHERE lower(name) = lower($1) AND deleted_at IS NULL)`,
+				candidate,
+			).Scan(&exists); err != nil {
+				return 0, fmt.Errorf("check generated placeholder uniqueness: %w", err)
+			}
+			if !exists {
+				resolvedName = candidate
+				break
+			}
+		}
+		if resolvedName == "" {
+			return 0, infraerrors.Conflict("PLACEHOLDER_ACCOUNT_EXISTS", "could not generate a unique placeholder account name")
+		}
+	}
+
+	var accountID int64
+	if err := tx.QueryRowContext(ctx, `
+		INSERT INTO public.accounts (name, platform, type, credentials, extra, concurrency, priority, status, schedulable)
+		VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9)
+		RETURNING id`,
+		resolvedName,
+		PlatformAnthropic,
+		AccountTypeOAuth,
+		`{"placeholder":true,"plan_type":"pro"}`,
+		`{}`,
+		10,
+		1,
+		StatusActive,
+		false,
+	).Scan(&accountID); err != nil {
+		return 0, fmt.Errorf("insert hosting placeholder account: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO public.account_groups (account_id, group_id, priority)
+		VALUES ($1, $2, 1)`,
+		accountID, hostingGroupID,
+	); err != nil {
+		return 0, fmt.Errorf("bind hosting placeholder account %d to group %d: %w", accountID, hostingGroupID, err)
+	}
+	return accountID, nil
+}
+
+func verifyRenewBoundAccount(ctx context.Context, tx *sql.Tx, userID int64, accountID int64) error {
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM public.accounts a
+			JOIN public.account_groups ag ON ag.account_id = a.id
+			JOIN public.groups g ON g.id = ag.group_id
+			JOIN public.user_allowed_groups uag ON uag.group_id = g.id
+			WHERE a.id = $1
+			  AND uag.user_id = $2
+			  AND g.subscription_type = $3
+			  AND g.status = $4
+			  AND g.deleted_at IS NULL
+			  AND a.deleted_at IS NULL
+			  AND a.platform = $5
+			  AND a.type IN ($6, $7)
+		)`,
+		accountID, userID, SubscriptionTypeHosting, StatusActive, PlatformAnthropic, AccountTypeOAuth, AccountTypeSetupToken,
+	).Scan(&exists); err != nil {
+		return fmt.Errorf("verify renew bound account %d for user %d: %w", accountID, userID, err)
+	}
+	if !exists {
+		return infraerrors.BadRequest("BOUND_ACCOUNT_NOT_IN_HOSTING_GROUP", "bound account is not a native Claude account in the user's active hosting group")
+	}
+	return nil
 }
 
 // staggerEffectiveAt returns base unchanged when no unexpired card shares an
