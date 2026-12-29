@@ -21,23 +21,30 @@ done
 case "${FAKE_MODE:-}" in
   match_default)
     if [[ "${URL}" == *"ref=main"* ]]; then
-      printf '%s\n200\n' "0.2.34"
+      printf '0.2.34\n\n200\n'
+    else
+      printf '{"message":"Not Found"}\n404\n'
+    fi
+    ;;
+  match_default_crlf)
+    if [[ "${URL}" == *"ref=main"* ]]; then
+      printf '0.2.34\r\n\n200\n'
     else
       printf '{"message":"Not Found"}\n404\n'
     fi
     ;;
   match_upgrade_branch)
     if [[ "${URL}" == *"ref=main"* ]]; then
-      printf '%s\n200\n' "0.2.33"
+      printf '0.2.33\n\n200\n'
     elif [[ "${URL}" == *"ref=upgrade/v0.2.34"* ]]; then
-      printf '%s\n200\n' "0.2.34"
+      printf '0.2.34\n\n200\n'
     else
       printf '{"message":"Not Found"}\n404\n'
     fi
     ;;
   mismatch_all)
     if [[ "${URL}" == *"ref=main"* ]]; then
-      printf '%s\n200\n' "0.2.33"
+      printf '0.2.33\n\n200\n'
     else
       printf '{"message":"Not Found"}\n404\n'
     fi
@@ -198,6 +205,32 @@ assert_fail_contains "api-500-fails-loudly" "HTTP 500" \
     EVENT_NAME="push" \
     CURL_BIN="${FAKE_CURL}" \
     FAKE_MODE="http_500" \
+    bash "${TARGET_SCRIPT}"
+
+# 7. Peer version with CRLF (\r\n) passes cleanly
+assert_pass_contains "peer-crlf-passes" "Version parity OK" \
+  env CROSS_REPO_READ_TOKEN="dummy-token" \
+    LOCAL_VERSION_FILE="${VER_OK}" \
+    PEER_REPO="huangxp1977-web/accton-customer-portal" \
+    PEER_VERSION_FILE=".upstream-version" \
+    PEER_DEFAULT_BRANCH="main" \
+    CURRENT_BRANCH="custom" \
+    EVENT_NAME="push" \
+    CURL_BIN="${FAKE_CURL}" \
+    FAKE_MODE="match_default_crlf" \
+    bash "${TARGET_SCRIPT}"
+
+# 8. upgrade/v0.2.35 branch with unbumped 0.2.34 local version must fail
+assert_fail_contains "upgrade-branch-unbumped-local-fails" "does not match branch" \
+  env CROSS_REPO_READ_TOKEN="dummy-token" \
+    LOCAL_VERSION_FILE="${VER_OK}" \
+    PEER_REPO="huangxp1977-web/accton-customer-portal" \
+    PEER_VERSION_FILE=".upstream-version" \
+    PEER_DEFAULT_BRANCH="main" \
+    CURRENT_BRANCH="upgrade/v0.2.35" \
+    EVENT_NAME="pull_request" \
+    CURL_BIN="${FAKE_CURL}" \
+    FAKE_MODE="match_default" \
     bash "${TARGET_SCRIPT}"
 
 echo "Summary: ${PASSED} passed, ${FAILED} failed"

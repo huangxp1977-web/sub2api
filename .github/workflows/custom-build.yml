@@ -240,8 +240,8 @@ jobs:
     needs: [build-linux-amd64]
     if: >-
       !failure() && !cancelled() &&
-      github.event_name != 'pull_request' &&
-      (github.event_name != 'workflow_dispatch' || inputs.deploy_oldvps == true)
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/custom' || startsWith(github.ref, 'refs/tags/custom-v'))) ||
+       (github.event_name == 'workflow_dispatch' && inputs.deploy_oldvps == true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:

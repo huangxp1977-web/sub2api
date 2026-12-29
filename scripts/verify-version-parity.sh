@@ -29,6 +29,14 @@ if [[ ! "${LOCAL_VERSION}" =~ ${VERSION_REGEX} ]]; then
   exit 1
 fi
 
+if [[ "${CURRENT_BRANCH}" =~ ^upgrade/v(.+)$ ]]; then
+  BRANCH_EXPECTED_VERSION="${BASH_REMATCH[1]}"
+  if [[ "${LOCAL_VERSION}" != "${BRANCH_EXPECTED_VERSION}" ]]; then
+    echo "::error::Local version '${LOCAL_VERSION}' does not match branch '${CURRENT_BRANCH}' (expected '${BRANCH_EXPECTED_VERSION}')" >&2
+    exit 1
+  fi
+fi
+
 FETCHED_VERSION=""
 FETCH_STATUS=""
 
@@ -48,6 +56,7 @@ fetch_peer_version() {
   FETCH_STATUS="${http_code}"
 
   if [[ "${http_code}" == "200" ]]; then
+    body="${body%$'\n'}"
     body="${body%$'\r'}"
     if [[ ! "${body}" =~ ${VERSION_REGEX} ]]; then
       echo "::error::Peer version file '${PEER_REPO}/${PEER_VERSION_FILE}@${ref}' has invalid version format: '${body}'" >&2

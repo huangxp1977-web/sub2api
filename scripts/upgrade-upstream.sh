@@ -71,6 +71,11 @@ if ! git -C "${SUB2API_DIR}" rev-parse --verify --quiet "refs/tags/${TAG}" >/dev
   exit 1
 fi
 
+if ! git -C "${SUB2API_DIR}" cat-file -e "${TAG}:frontend" 2>/dev/null; then
+  echo "ERROR: Tag '${TAG}' does not contain a 'frontend' directory in ${SUB2API_DIR}" >&2
+  exit 1
+fi
+
 if [[ "${PORTAL_ONLY}" -eq 0 ]]; then
   echo "==> [sub2api] Preparing branch upgrade/${TAG}..."
   if git -C "${SUB2API_DIR}" show-ref --verify --quiet "refs/heads/upgrade/${TAG}"; then
@@ -101,9 +106,8 @@ if [[ "${PORTAL_ONLY}" -eq 0 ]]; then
 fi
 
 echo "==> [portal] Updating upstream-frontend snapshot to ${TAG}..."
-ORIG_PORTAL_BRANCH="$(git -C "${PORTAL_DIR}" branch --show-current)"
 git -C "${PORTAL_DIR}" switch upstream-frontend
-find "${PORTAL_DIR}" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+git -C "${PORTAL_DIR}" rm -rf --quiet --ignore-unmatch .
 git -C "${SUB2API_DIR}" archive "${TAG}" frontend | tar -x --strip-components=1 -C "${PORTAL_DIR}"
 
 git -C "${PORTAL_DIR}" add -A
