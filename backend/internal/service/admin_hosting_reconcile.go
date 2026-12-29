@@ -7,11 +7,14 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
 )
+
+const maxHostingOverviewCardWorkers = 6
 
 // HostingOverviewItem is one tenant row on the admin hosting reconciliation view.
 type HostingOverviewItem struct {
@@ -263,23 +266,10 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 
 	if s.hostingRuntime != nil {
 		now := time.Now().UTC()
-		for i := range items {
-			if items[i].CardCount <= 0 {
-				continue
-			}
-			cards, err := s.hostingRuntime.ReadAdminPortalCards(ctx, items[i].UserID, now)
-			if err != nil {
-				return nil, fmt.Errorf("read hosting overview portal cards for user %d: %w", items[i].UserID, err)
-			}
-			if cards != nil {
-				items[i].Cards = cards
-				items[i].CardCount = len(cards)
-				if len(cards) == 0 {
-					items[i].CurrentCardID = nil
-					items[i].CurrentCardOrdinal = nil
-					items[i].CurrentCardExpiresAt = nil
-				}
-			}
+		if err := populateHostingOverviewCards(ctx, items, func(runCtx context.Context, userID int64) ([]hosting.PortalCard, error) {
+			return s.hostingRuntime.ReadAdminPortalCards(runCtx, userID, now)
+		}); err != nil {
+			return nil, err
 		}
 	}
 
@@ -289,6 +279,87 @@ LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
 		Page:     page,
 		PageSize: pageSize,
 	}, nil
+}
+
+func populateHostingOverviewCards(
+	ctx context.Context,
+	items []HostingOverviewItem,
+	readCards func(ctx context.Context, userID int64) ([]hosting.PortalCard, error),
+) error {
+	targets := make([]int, 0, len(items))
+	for i := range items {
+		if items[i].CardCount > 0 {
+			targets = append(targets, i)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+
+	applyCards := func(idx int, cards []hosting.PortalCard) {
+		if cards == nil {
+			return
+		}
+		items[idx].Cards = cards
+		items[idx].CardCount = len(cards)
+		if len(cards) == 0 {
+			items[idx].CurrentCardID = nil
+			items[idx].CurrentCardOrdinal = nil
+			items[idx].CurrentCardExpiresAt = nil
+		}
+	}
+
+	if len(targets) == 1 {
+		idx := targets[0]
+		cards, err := readCards(ctx, items[idx].UserID)
+		if err != nil {
+			return fmt.Errorf("read hosting overview portal cards for user %d: %w", items[idx].UserID, err)
+		}
+		applyCards(idx, cards)
+		return nil
+	}
+
+	workers := maxHostingOverviewCardWorkers
+	if len(targets) < workers {
+		workers = len(targets)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan int, len(targets))
+	for _, idx := range targets {
+		jobs <- idx
+	}
+	close(jobs)
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range jobs {
+				if runCtx.Err() != nil {
+					return
+				}
+				cards, err := readCards(runCtx, items[idx].UserID)
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("read hosting overview portal cards for user %d: %w", items[idx].UserID, err)
+						cancel()
+					})
+					return
+				}
+				applyCards(idx, cards)
+			}
+		}()
+	}
+	wg.Wait()
+	return firstErr
 }
 
 // GetHostingUserDetail returns a read-only reconciliation view for one hosting user.
