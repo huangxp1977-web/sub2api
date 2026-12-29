@@ -12,7 +12,6 @@ import (
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
 	"github.com/Wei-Shaw/sub2api/internal/hosting"
 	infraerrors "github.com/Wei-Shaw/sub2api/internal/pkg/errors"
@@ -241,7 +240,7 @@ func validateHostingPlaceholderName(name string) error {
 	if name == "" {
 		return nil
 	}
-	if len(name) > 100 || utf8.RuneCountInString(name) > 100 {
+	if len(name) > 100 {
 		return infraerrors.BadRequest("INVALID_PLACEHOLDER_NAME", "placeholder_name must be at most 100 characters")
 	}
 	for _, r := range name {
