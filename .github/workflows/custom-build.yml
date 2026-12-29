@@ -7,6 +7,9 @@ on:
       - 'upgrade/*'
     tags:
       - 'custom-v*'
+  pull_request:
+    branches:
+      - 'custom'
   workflow_dispatch:
     inputs:
       run_tests:
@@ -38,7 +41,22 @@ permissions:
   contents: read
 
 jobs:
+  verify-version-parity:
+    name: Verify Dual-Repo Version Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check backend VERSION matches accton-customer-portal .upstream-version
+        env:
+          LOCAL_VERSION_FILE: backend/cmd/server/VERSION
+          PEER_REPO: huangxp1977-web/accton-customer-portal
+          PEER_VERSION_FILE: .upstream-version
+          PEER_DEFAULT_BRANCH: main
+          CROSS_REPO_READ_TOKEN: ${{ secrets.CROSS_REPO_READ_TOKEN }}
+        run: bash scripts/verify-version-parity.sh
+
   build-frontend:
+    needs: [verify-version-parity]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -63,6 +81,7 @@ jobs:
           retention-days: 1
 
   test-backend:
+    needs: [verify-version-parity]
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.run_tests == true }}
     runs-on: ubuntu-latest
     services:
@@ -221,7 +240,8 @@ jobs:
     needs: [build-linux-amd64]
     if: >-
       !failure() && !cancelled() &&
-      (github.event_name != 'workflow_dispatch' || inputs.deploy_oldvps == true)
+      ((github.event_name == 'push' && (github.ref == 'refs/heads/custom' || startsWith(github.ref, 'refs/tags/custom-v'))) ||
+       (github.event_name == 'workflow_dispatch' && inputs.deploy_oldvps == true))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
