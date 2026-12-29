@@ -68,26 +68,25 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
 			AddRow(int64(501), "c104@example.com").
 			AddRow(int64(502), "c105@example.com"))
-	for _, cid := range []int64{104, 105} {
+	for cardIdx, cid := range []int64{104, 105} {
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 			WithArgs(cid, int64(19), eff, exp).
 			WillReturnRows(sqlmock.NewRows([]string{"reqs", "used", "complete"}).AddRow(int64(3), 1.25, true))
-		for _, kind := range []hosting.WindowKind{hosting.Window5h, hosting.Window7d} {
+		for kindIdx, kind := range []hosting.WindowKind{hosting.Window5h, hosting.Window7d} {
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
 				WithArgs(cid, string(kind), sqlmock.AnyArg()).
 				WillReturnRows(emptyWin())
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3`).
 				WithArgs(cid, string(kind), sqlmock.AnyArg()).
 				WillReturnRows(emptyWin())
-			mock.ExpectQuery(`(?s)SELECT \$1::bigint IS NOT NULL AND EXISTS \(.*NOT w\.assigned`).
-				WithArgs(cid, int64(19), eff, exp).
-				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectQuery(`(?s)SELECT EXISTS \(.*cw\.window_kind=\$5`).
 				WithArgs(cid, int64(19), eff, exp, string(kind)).
 				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-			mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
-				WithArgs("hosting_quota_policy_v1").
-				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			if cardIdx == 0 && kindIdx == 0 {
+				mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+					WithArgs("hosting_quota_policy_v1").
+					WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			}
 		}
 	}
 	mock.ExpectCommit()

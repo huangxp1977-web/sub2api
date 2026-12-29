@@ -27,26 +27,22 @@ func TestBoundAccount_PortalCardsVisibilitySequentialLabelsAndPrivacy(t *testing
 			"window_id", "card_id", "window_kind", "starts_at", "ends_at", "capacity_usd", "coverage_status", "evidence_ref",
 		})
 	}
-	expectIdleCard := func(mock sqlmock.Sqlmock, cardID, userID int64) {
+	expectIdleCard := func(mock sqlmock.Sqlmock, cardID, userID int64, expectPolicyFetch bool) {
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 			WithArgs(cardID, userID, eff, exp).
 			WillReturnRows(sqlmock.NewRows([]string{"reqs", "used", "complete"}).AddRow(int64(0), 0.0, true))
-		for _, kind := range []WindowKind{Window5h, Window7d} {
+		for i, kind := range []WindowKind{Window5h, Window7d} {
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
 				WithArgs(cardID, string(kind), now).
 				WillReturnRows(emptyWin())
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3`).
 				WithArgs(cardID, string(kind), now).
 				WillReturnRows(emptyWin())
-			mock.ExpectQuery(`(?s)SELECT \$1::bigint IS NOT NULL AND EXISTS \(.*NOT w\.assigned`).
-				WithArgs(cardID, userID, eff, exp).
-				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-			mock.ExpectQuery(`(?s)SELECT EXISTS \(.*cw\.window_kind=\$5`).
-				WithArgs(cardID, userID, eff, exp, string(kind)).
-				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-			mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
-				WithArgs(settingsKey).
-				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			if expectPolicyFetch && i == 0 {
+				mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+					WithArgs(settingsKey).
+					WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			}
 		}
 	}
 
@@ -73,8 +69,8 @@ func TestBoundAccount_PortalCardsVisibilitySequentialLabelsAndPrivacy(t *testing
 				AddRow(int64(501), "alice.smith@gmail.com").
 				AddRow(int64(503), "bob.jones@gmail.com"))
 
-		expectIdleCard(mock, 102, 10)
-		expectIdleCard(mock, 104, 10)
+		expectIdleCard(mock, 102, 10, true)
+		expectIdleCard(mock, 104, 10, false)
 		mock.ExpectCommit()
 
 		cards, err := NewRuntime(db).ReadUserPortalCards(context.Background(), 10, now)
@@ -113,7 +109,7 @@ func TestBoundAccount_PortalCardsVisibilitySequentialLabelsAndPrivacy(t *testing
 			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
 				AddRow(int64(501), "alice.smith@gmail.com"))
 
-		expectIdleCard(mock, 102, 10)
+		expectIdleCard(mock, 102, 10, true)
 		mock.ExpectCommit()
 
 		cards, err := NewRuntime(db).ReadAdminPortalCards(context.Background(), 10, now)

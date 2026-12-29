@@ -116,6 +116,36 @@ func (r *Runtime) readPortalCardsTx(ctx context.Context, userID int64, now time.
 	return r.readUserPortalCards(ctx, userID, now, includeRawAccount)
 }
 
+type portalCardReadCache struct {
+	policiesLoaded bool
+	policies       []PolicyVersion
+}
+
+func (c *portalCardReadCache) capacityForPlanWindow(ctx context.Context, r *Runtime, planCode *string, startsAt time.Time, kind WindowKind) (*float64, error) {
+	if !c.policiesLoaded {
+		list, err := r.ListPolicyVersions(ctx)
+		if err != nil {
+			return nil, err
+		}
+		c.policies = list
+		c.policiesLoaded = true
+	}
+	v, err := resolvePolicyForPlanWindow(c.policies, planCode, startsAt, time.Time{})
+	if err != nil {
+		return nil, err
+	}
+	var capUSD float64
+	switch kind {
+	case Window5h:
+		capUSD = v.Capacity5hUSD
+	case Window7d:
+		capUSD = v.Capacity7dUSD
+	default:
+		return nil, fmt.Errorf("%w: unknown window kind", ErrInvalidEvent)
+	}
+	return &capUSD, nil
+}
+
 func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now time.Time, includeRawAccount bool) ([]PortalCard, error) {
 	cards, err := r.ListCards(ctx, userID)
 	if err != nil {
@@ -136,6 +166,11 @@ func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now tim
 	activeEmails, err := r.ActiveBoundAccountEmails(ctx, userID)
 	if err != nil {
 		return nil, err
+	}
+
+	var cache portalCardReadCache
+	resolveCap := func(ctx context.Context, planCode *string, startsAt time.Time, kind WindowKind) (*float64, error) {
+		return cache.capacityForPlanWindow(ctx, r, planCode, startsAt, kind)
 	}
 
 	out := make([]PortalCard, 0, len(nonExpired))
@@ -173,11 +208,13 @@ func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now tim
 			pc.ExpiresAt = &expStr
 		}
 
+		var cum knownCardCumulative
 		if c.ExpiresAt != nil && !now.Before(c.EffectiveAt) {
 			reqs, cost, complete, err := r.cardCumulativeEvidence(ctx, c)
 			if err != nil {
 				return nil, err
 			}
+			cum = knownCardCumulative{valid: true, reqs: reqs, complete: complete}
 			if complete && finiteWindowAmount(cost) {
 				pc.CumulativeRequests = &reqs
 				pc.CumulativeActualCostUSD = &cost
@@ -187,7 +224,7 @@ func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now tim
 		}
 
 		if active {
-			w5, pending5, err := r.portalWindowState(ctx, c, Window5h, now)
+			w5, pending5, err := r.portalWindowStateWithHints(ctx, c, Window5h, now, cum, resolveCap)
 			if err != nil {
 				return nil, err
 			}
@@ -196,7 +233,7 @@ func (r *Runtime) readUserPortalCards(ctx context.Context, userID int64, now tim
 				pc.HasPending = true
 			}
 
-			w7, pending7, err := r.portalWindowState(ctx, c, Window7d, now)
+			w7, pending7, err := r.portalWindowStateWithHints(ctx, c, Window7d, now, cum, resolveCap)
 			if err != nil {
 				return nil, err
 			}
@@ -280,6 +317,17 @@ func (r *Runtime) cardCumulativeEvidence(ctx context.Context, card Card) (int64,
 }
 
 func (r *Runtime) portalWindowState(ctx context.Context, card Card, kind WindowKind, now time.Time) (PortalWindow, bool, error) {
+	return r.portalWindowStateWithHints(ctx, card, kind, now, knownCardCumulative{}, nil)
+}
+
+func (r *Runtime) portalWindowStateWithHints(
+	ctx context.Context,
+	card Card,
+	kind WindowKind,
+	now time.Time,
+	cum knownCardCumulative,
+	resolveCap policyCapacityResolver,
+) (PortalWindow, bool, error) {
 	st, err := r.windowState(ctx, card, kind, now)
 	if err != nil {
 		return PortalWindow{Status: PortalWindowUnknown}, true, err
@@ -311,7 +359,7 @@ func (r *Runtime) portalWindowState(ctx context.Context, card Card, kind WindowK
 		return pw, false, nil
 	}
 
-	vst, pendingReason, err := r.virtualWindowState(ctx, card, kind, now)
+	vst, pendingReason, err := r.virtualWindowStateWithHints(ctx, card, kind, now, cum, resolveCap)
 	if err != nil {
 		return PortalWindow{Status: PortalWindowUnknown}, true, err
 	}

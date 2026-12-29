@@ -90,10 +90,32 @@ func (r *Runtime) checkCardAdmission(ctx context.Context, card Card, now time.Ti
 	return a, nil
 }
 
+// knownCardCumulative carries same-snapshot cumulative evidence already computed
+// by cardCumulativeEvidence inside a read-only REPEATABLE READ transaction so
+// virtualWindowState can avoid repeating the identical full-term unassigned scan.
+type knownCardCumulative struct {
+	valid    bool
+	reqs     int64
+	complete bool
+}
+
+type policyCapacityResolver func(ctx context.Context, planCode *string, startsAt time.Time, kind WindowKind) (*float64, error)
+
 // virtualWindowState implements demand-driven (1A) admission for an idle card
 // with no active window of kind covering now. It never writes to the database;
 // any gap, untrusted predecessor, or missing/invalid policy fails closed.
 func (r *Runtime) virtualWindowState(ctx context.Context, card Card, kind WindowKind, now time.Time) (*WindowState, string, error) {
+	return r.virtualWindowStateWithHints(ctx, card, kind, now, knownCardCumulative{}, nil)
+}
+
+func (r *Runtime) virtualWindowStateWithHints(
+	ctx context.Context,
+	card Card,
+	kind WindowKind,
+	now time.Time,
+	cum knownCardCumulative,
+	resolveCap policyCapacityResolver,
+) (*WindowState, string, error) {
 	last, err := r.LastWindowBefore(ctx, card.CardID, kind, now.Truncate(time.Microsecond))
 	if err != nil {
 		return nil, "", err
@@ -103,14 +125,31 @@ func (r *Runtime) virtualWindowState(ctx context.Context, card Card, kind Window
 		!finiteWindowAmount(*last.CapacityUSD)) {
 		return nil, "window_missing", nil
 	}
-	hasGap, err := r.hasVirtualWindowGap(ctx, card, kind, last)
-	if err != nil {
-		return nil, "", err
+	var hasGap bool
+	if cum.valid {
+		if !cum.complete {
+			hasGap = true
+		} else if cum.reqs > 0 {
+			hasGap, err = r.hasUncoveredAssignedRows(ctx, card, kind)
+			if err != nil {
+				return nil, "", err
+			}
+		}
+	} else {
+		hasGap, err = r.hasVirtualWindowGap(ctx, card, kind, last)
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	if hasGap {
 		return nil, "window_missing", nil
 	}
-	capPtr, err := r.CapacityForPlanWindow(ctx, card.PlanCode, now, kind)
+	var capPtr *float64
+	if resolveCap != nil {
+		capPtr, err = resolveCap(ctx, card.PlanCode, now, kind)
+	} else {
+		capPtr, err = r.CapacityForPlanWindow(ctx, card.PlanCode, now, kind)
+	}
 	if errors.Is(err, ErrNoPolicy) {
 		return nil, "policy_missing", nil
 	}
@@ -144,6 +183,13 @@ func (r *Runtime) hasVirtualWindowGap(ctx context.Context, card Card, kind Windo
 		WHERE NOT w.assigned
 	)`, []any{&unassigned}, card.CardID, card.UserID, card.EffectiveAt, *card.ExpiresAt); err != nil || unassigned {
 		return unassigned, err
+	}
+	return r.hasUncoveredAssignedRows(ctx, card, kind)
+}
+
+func (r *Runtime) hasUncoveredAssignedRows(ctx context.Context, card Card, kind WindowKind) (bool, error) {
+	if card.ExpiresAt == nil {
+		return true, nil
 	}
 	var uncoveredAssigned bool
 	err := queryRow(ctx, r.qu, `SELECT EXISTS (
