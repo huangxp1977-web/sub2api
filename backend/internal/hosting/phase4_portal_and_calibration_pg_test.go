@@ -265,7 +265,7 @@ func TestPhase4PG_AdminOverviewAndUserDetailReconciliation(t *testing.T) {
 		nil, nil, nil, nil, nil, rt, db,
 	)
 
-	overview, err := adminSvc.ListHostingOverview(ctx, 1, 20, "admin-view")
+	overview, err := adminSvc.ListHostingOverview(ctx, 1, 20, "admin-view", false)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), overview.Total)
 	require.Len(t, overview.Items, 1)
