@@ -83,6 +83,7 @@ WITH hosting_tenants AS (
 		AND (
 			(
 				$1 = ''
+				AND NOT $3
 				AND EXISTS (
 					SELECT 1 FROM hosting.card c
 					WHERE c.user_id = u.id
@@ -92,7 +93,7 @@ WITH hosting_tenants AS (
 				)
 			)
 			OR (
-				$1 <> ''
+				($1 <> '' OR $3)
 				AND (
 					EXISTS (SELECT 1 FROM hosting.card c WHERE c.user_id = u.id)
 					OR EXISTS (
@@ -104,7 +105,7 @@ WITH hosting_tenants AS (
 							AND g.deleted_at IS NULL
 					)
 				)
-				AND (u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
+				AND ($1 = '' OR u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 			)
 		)
 )`
@@ -116,7 +117,7 @@ func escapeHostingLike(q string) string {
 }
 
 // ListHostingOverview returns a paginated read-only summary of all hosting tenants.
-func (s *adminServiceImpl) ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*HostingOverviewPage, error) {
+func (s *adminServiceImpl) ListHostingOverview(ctx context.Context, page, pageSize int, search string, includeExpired bool) (*HostingOverviewPage, error) {
 	if s.primaryDB == nil {
 		return nil, infraerrors.ServiceUnavailable("HOSTING_RUNTIME_UNAVAILABLE", "hosting database is not configured")
 	}
@@ -133,7 +134,7 @@ func (s *adminServiceImpl) ListHostingOverview(ctx context.Context, page, pageSi
 	likePattern := escapeHostingLike(q)
 
 	var total int64
-	if err := s.primaryDB.QueryRowContext(ctx, hostingTenantsCTE+` SELECT COUNT(*) FROM hosting_tenants`, q, likePattern).Scan(&total); err != nil {
+	if err := s.primaryDB.QueryRowContext(ctx, hostingTenantsCTE+` SELECT COUNT(*) FROM hosting_tenants`, q, likePattern, includeExpired).Scan(&total); err != nil {
 		return nil, fmt.Errorf("count hosting overview tenants: %w", err)
 	}
 
@@ -209,7 +210,7 @@ LEFT JOIN LATERAL (
 		AND a.schedulable = true
 ) sc ON true
 ORDER BY ht.user_id ASC
-LIMIT $3 OFFSET $4`, q, likePattern, pageSize, offset)
+LIMIT $4 OFFSET $5`, q, likePattern, includeExpired, pageSize, offset)
 	if err != nil {
 		return nil, fmt.Errorf("list hosting overview: %w", err)
 	}

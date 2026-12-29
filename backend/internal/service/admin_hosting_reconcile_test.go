@@ -34,12 +34,12 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	}})
 	require.NoError(t, err)
 
-	mock.ExpectQuery(`(?s)\$1 = '' AND EXISTS \(.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
-		WithArgs("", "%%").
+	mock.ExpectQuery(`(?s)\$1 = ''\s+AND NOT \$3\s+AND EXISTS \(.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
+		WithArgs("", "%%", false).
 		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 	mock.ExpectQuery(`(?s)WITH hosting_tenants AS.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*COUNT\(\*\)::int AS card_count.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*c\.is_current = true.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\)`).
-		WithArgs("", "%%", 20, int64(0)).
+		WithArgs("", "%%", false, 20, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"user_id", "user_email", "group_id", "group_name", "group_status",
 			"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -94,7 +94,7 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	}
 	mock.ExpectCommit()
 
-	page, err := svc.ListHostingOverview(context.Background(), 1, 20, "")
+	page, err := svc.ListHostingOverview(context.Background(), 1, 20, "", false)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), page.Total)
 	require.Equal(t, 1, page.Page)
@@ -133,12 +133,12 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 		svc.SetPrimaryDB(db)
 		svc.SetHostingRuntime(hosting.NewRuntime(db))
 
-		mock.ExpectQuery(`(?s)\$1 <> '' AND.*EXISTS \(SELECT 1 FROM hosting\.card c WHERE c\.user_id = u\.id\).*ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
-			WithArgs("expired@example.com", "%expired@example.com%").
+		mock.ExpectQuery(`(?s)\(\$1 <> '' OR \$3\).*EXISTS \(SELECT 1 FROM hosting\.card c WHERE c\.user_id = u\.id\).*ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("expired@example.com", "%expired@example.com%", false).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
-			WithArgs("expired@example.com", "%expired@example.com%", 20, int64(0)).
+			WithArgs("expired@example.com", "%expired@example.com%", false, 20, int64(0)).
 			WillReturnRows(sqlmock.NewRows([]string{
 				"user_id", "user_email", "group_id", "group_name", "group_status",
 				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -152,7 +152,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 			))
 
 		// CardCount == 0 so ReadUserPortalCards must NOT be called.
-		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "expired@example.com")
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "expired@example.com", false)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), page.Total)
 		require.Len(t, page.Items, 1)
@@ -166,6 +166,41 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("include_expired_returns_expired_tenant_with_empty_search", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		svc := &adminServiceImpl{}
+		svc.SetPrimaryDB(db)
+		svc.SetHostingRuntime(hosting.NewRuntime(db))
+
+		mock.ExpectQuery(`(?s)\(\$1 <> '' OR \$3\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("", "%%", true).
+			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
+
+		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
+			WithArgs("", "%%", true, 20, int64(0)).
+			WillReturnRows(sqlmock.NewRows([]string{
+				"user_id", "user_email", "group_id", "group_name", "group_status",
+				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
+				"current_card_ordinal", "current_card_expires_at", "pending_count",
+				"primary_claude_schedulable_count", "backup_supply_schedulable_count",
+			}).AddRow(
+				int64(10), "expired-only@example.com", int64(11), "g-10", "active",
+				false, true, 0, nil,
+				nil, nil, 0,
+				0, 2,
+			))
+
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "", true)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), page.Total)
+		require.Len(t, page.Items, 1)
+		require.Equal(t, int64(10), page.Items[0].UserID)
+		require.Empty(t, page.Items[0].Cards)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("nil_hosting_runtime_does_not_panic_and_returns_empty_cards", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -176,11 +211,11 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 
 		exp := time.Now().UTC().Add(10 * 24 * time.Hour)
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM hosting_tenants`).
-			WithArgs("", "%%").
+			WithArgs("", "%%", false).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
-			WithArgs("", "%%", 20, int64(0)).
+			WithArgs("", "%%", false, 20, int64(0)).
 			WillReturnRows(sqlmock.NewRows([]string{
 				"user_id", "user_email", "group_id", "group_name", "group_status",
 				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -193,7 +228,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 				1, 0,
 			))
 
-		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "")
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "", false)
 		require.NoError(t, err)
 		require.Len(t, page.Items, 1)
 		require.NotNil(t, page.Items[0].Cards)
@@ -349,10 +384,10 @@ func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(
 		svc.SetPrimaryDB(db)
 
 		mock.ExpectQuery(`(?s)ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
-			WithArgs(`a_b%c\d`, `%a\_b\%c\\d%`).
+			WithArgs(`a_b%c\d`, `%a\_b\%c\\d%`, false).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(0)))
 
-		page, err := svc.ListHostingOverview(context.Background(), 1, 20, `a_b%c\d`)
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, `a_b%c\d`, false)
 		require.NoError(t, err)
 		require.Equal(t, int64(0), page.Total)
 		require.Empty(t, page.Items)
@@ -367,11 +402,11 @@ func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(
 		svc.SetPrimaryDB(db)
 
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM hosting_tenants`).
-			WithArgs("", "%%").
+			WithArgs("", "%%", false).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(5)))
 
 		// Must short-circuit without executing a negative-OFFSET query.
-		page, err := svc.ListHostingOverview(context.Background(), math.MaxInt, 20, "")
+		page, err := svc.ListHostingOverview(context.Background(), math.MaxInt, 20, "", false)
 		require.NoError(t, err)
 		require.Equal(t, int64(5), page.Total)
 		require.Empty(t, page.Items)

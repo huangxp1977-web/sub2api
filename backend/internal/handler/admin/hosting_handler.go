@@ -202,7 +202,7 @@ func (h *HostingHandler) ConvertGroupToHosting(c *gin.Context) {
 	})
 }
 
-// Overview handles GET /api/v1/admin/hosting/overview?page=1&page_size=20&search=.
+// Overview handles GET /api/v1/admin/hosting/overview?page=1&page_size=20&search=&include_expired=false.
 func (h *HostingHandler) Overview(c *gin.Context) {
 	page := 1
 	if raw := strings.TrimSpace(c.Query("page")); raw != "" {
@@ -217,7 +217,9 @@ func (h *HostingHandler) Overview(c *gin.Context) {
 		}
 	}
 	search := strings.TrimSpace(c.Query("search"))
-	res, err := h.adminService.ListHostingOverview(c.Request.Context(), page, pageSize, search)
+	rawIncludeExpired := strings.ToLower(strings.TrimSpace(c.Query("include_expired")))
+	includeExpired := rawIncludeExpired == "true" || rawIncludeExpired == "1"
+	res, err := h.adminService.ListHostingOverview(c.Request.Context(), page, pageSize, search, includeExpired)
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

@@ -37,9 +37,10 @@ type hostingHandlerAdminStub struct {
 	lastConvertInput   *service.ConvertGroupToHostingInput
 	convertResp        *service.ConvertGroupToHostingResult
 	convertErr         error
-	lastOverviewPage   int
-	lastOverviewSize   int
-	lastOverviewSearch string
+	lastOverviewPage           int
+	lastOverviewSize           int
+	lastOverviewSearch         string
+	lastOverviewIncludeExpired bool
 	overviewResp       *service.HostingOverviewPage
 	overviewErr        error
 	lastDetailUserID   int64
@@ -84,10 +85,11 @@ func (s *hostingHandlerAdminStub) ConvertGroupToHosting(_ context.Context, group
 	return s.convertResp, s.convertErr
 }
 
-func (s *hostingHandlerAdminStub) ListHostingOverview(_ context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+func (s *hostingHandlerAdminStub) ListHostingOverview(_ context.Context, page, pageSize int, search string, includeExpired bool) (*service.HostingOverviewPage, error) {
 	s.lastOverviewPage = page
 	s.lastOverviewSize = pageSize
 	s.lastOverviewSearch = search
+	s.lastOverviewIncludeExpired = includeExpired
 	return s.overviewResp, s.overviewErr
 }
 
@@ -430,7 +432,7 @@ func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
 		}
 		r := setupHostingHandlerRouter(stub)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/overview?page=2&page_size=15&search=alice", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/overview?page=2&page_size=15&search=alice&include_expired=true", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 
@@ -438,6 +440,7 @@ func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
 		require.Equal(t, 2, stub.lastOverviewPage)
 		require.Equal(t, 15, stub.lastOverviewSize)
 		require.Equal(t, "alice", stub.lastOverviewSearch)
+		require.True(t, stub.lastOverviewIncludeExpired)
 	})
 
 	t.Run("detail_invalid_user_id_400", func(t *testing.T) {

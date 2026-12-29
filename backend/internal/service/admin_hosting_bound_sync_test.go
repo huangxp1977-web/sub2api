@@ -152,11 +152,11 @@ func TestListHostingOverview_IncludesAdminBoundAccountName(t *testing.T) {
 	require.NoError(t, err)
 
 	mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FROM hosting_tenants`).
-		WithArgs("", "%%").
+		WithArgs("", "%%", false).
 		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 	mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
-		WithArgs("", "%%", 20, int64(0)).
+		WithArgs("", "%%", false, 20, int64(0)).
 		WillReturnRows(sqlmock.NewRows([]string{
 			"user_id", "user_email", "group_id", "group_name", "group_status",
 			"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -202,7 +202,7 @@ func TestListHostingOverview_IncludesAdminBoundAccountName(t *testing.T) {
 	}
 	mock.ExpectCommit()
 
-	page, err := svc.ListHostingOverview(context.Background(), 1, 20, "")
+	page, err := svc.ListHostingOverview(context.Background(), 1, 20, "", false)
 	require.NoError(t, err)
 	require.Len(t, page.Items, 1)
 	require.Len(t, page.Items[0].Cards, 1)

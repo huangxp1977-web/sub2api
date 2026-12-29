@@ -913,7 +913,7 @@ func (s *stubAdminService) ConvertGroupToHosting(ctx context.Context, groupID in
 	return &service.ConvertGroupToHostingResult{SubscriptionPreserved: true}, nil
 }
 
-func (s *stubAdminService) ListHostingOverview(ctx context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+func (s *stubAdminService) ListHostingOverview(ctx context.Context, page, pageSize int, search string, includeExpired bool) (*service.HostingOverviewPage, error) {
 	return &service.HostingOverviewPage{Items: []service.HostingOverviewItem{}, Page: page, PageSize: pageSize}, nil
 }
 
