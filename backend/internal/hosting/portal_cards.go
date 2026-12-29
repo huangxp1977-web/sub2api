@@ -316,10 +316,6 @@ func (r *Runtime) cardCumulativeEvidence(ctx context.Context, card Card) (int64,
 	return reqs, used, complete, err
 }
 
-func (r *Runtime) portalWindowState(ctx context.Context, card Card, kind WindowKind, now time.Time) (PortalWindow, bool, error) {
-	return r.portalWindowStateWithHints(ctx, card, kind, now, knownCardCumulative{}, nil)
-}
-
 func (r *Runtime) portalWindowStateWithHints(
 	ctx context.Context,
 	card Card,
