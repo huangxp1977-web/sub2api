@@ -19,35 +19,36 @@ import (
 type hostingHandlerAdminStub struct {
 	*stubAdminService
 
-	lastIssueInput     *service.IssueHostingCardInput
-	issueCardResp      *hosting.Card
-	issueCardErr       error
-	listCardsUserID    int64
-	listCardsResp      []hosting.CardState
-	listCardsErr       error
-	lastPolicyInput    *service.PublishHostingPolicyInput
-	policyResp         *hosting.PolicyVersion
-	policyErr          error
-	listPoliciesResp   []hosting.PolicyVersion
-	listPoliciesErr    error
-	lastResolveInput   *service.ResolveHostingAttributionInput
-	resolveResp        *service.ResolveHostingAttributionResult
-	resolveErr         error
-	lastConvertGID     int64
-	lastConvertInput   *service.ConvertGroupToHostingInput
-	convertResp        *service.ConvertGroupToHostingResult
-	convertErr         error
-	lastOverviewPage   int
-	lastOverviewSize   int
-	lastOverviewSearch string
-	overviewResp       *service.HostingOverviewPage
-	overviewErr        error
-	lastDetailUserID   int64
-	detailResp         *service.HostingUserDetail
-	detailErr          error
-	lastCalibInput     *hosting.CalibrationInput
-	calibResp          []hosting.CalibrationRecommendation
-	calibErr           error
+	lastIssueInput             *service.IssueHostingCardInput
+	issueCardResp              *hosting.Card
+	issueCardErr               error
+	listCardsUserID            int64
+	listCardsResp              []hosting.CardState
+	listCardsErr               error
+	lastPolicyInput            *service.PublishHostingPolicyInput
+	policyResp                 *hosting.PolicyVersion
+	policyErr                  error
+	listPoliciesResp           []hosting.PolicyVersion
+	listPoliciesErr            error
+	lastResolveInput           *service.ResolveHostingAttributionInput
+	resolveResp                *service.ResolveHostingAttributionResult
+	resolveErr                 error
+	lastConvertGID             int64
+	lastConvertInput           *service.ConvertGroupToHostingInput
+	convertResp                *service.ConvertGroupToHostingResult
+	convertErr                 error
+	lastOverviewPage           int
+	lastOverviewSize           int
+	lastOverviewSearch         string
+	lastOverviewIncludeExpired bool
+	overviewResp               *service.HostingOverviewPage
+	overviewErr                error
+	lastDetailUserID           int64
+	detailResp                 *service.HostingUserDetail
+	detailErr                  error
+	lastCalibInput             *hosting.CalibrationInput
+	calibResp                  []hosting.CalibrationRecommendation
+	calibErr                   error
 }
 
 func (s *hostingHandlerAdminStub) IssueHostingCard(_ context.Context, input service.IssueHostingCardInput) (*hosting.Card, error) {
@@ -84,10 +85,11 @@ func (s *hostingHandlerAdminStub) ConvertGroupToHosting(_ context.Context, group
 	return s.convertResp, s.convertErr
 }
 
-func (s *hostingHandlerAdminStub) ListHostingOverview(_ context.Context, page, pageSize int, search string) (*service.HostingOverviewPage, error) {
+func (s *hostingHandlerAdminStub) ListHostingOverview(_ context.Context, page, pageSize int, search string, includeExpired bool) (*service.HostingOverviewPage, error) {
 	s.lastOverviewPage = page
 	s.lastOverviewSize = pageSize
 	s.lastOverviewSearch = search
+	s.lastOverviewIncludeExpired = includeExpired
 	return s.overviewResp, s.overviewErr
 }
 
@@ -430,7 +432,7 @@ func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
 		}
 		r := setupHostingHandlerRouter(stub)
 
-		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/overview?page=2&page_size=15&search=alice", nil)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/admin/hosting/overview?page=2&page_size=15&search=alice&include_expired=true", nil)
 		rec := httptest.NewRecorder()
 		r.ServeHTTP(rec, req)
 
@@ -438,6 +440,7 @@ func TestHostingHandler_OverviewAndUserDetail(t *testing.T) {
 		require.Equal(t, 2, stub.lastOverviewPage)
 		require.Equal(t, 15, stub.lastOverviewSize)
 		require.Equal(t, "alice", stub.lastOverviewSearch)
+		require.True(t, stub.lastOverviewIncludeExpired)
 	})
 
 	t.Run("detail_invalid_user_id_400", func(t *testing.T) {
