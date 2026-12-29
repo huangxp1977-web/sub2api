@@ -93,7 +93,7 @@ func (s *adminServiceImpl) IssueHostingCard(ctx context.Context, input IssueHost
 	}
 	evidenceRef := strings.TrimSpace(input.EvidenceRef)
 	if evidenceRef == "" {
-		return nil, infraerrors.BadRequest("EVIDENCE_REF_REQUIRED", "evidence_ref is required")
+		evidenceRef = fmt.Sprintf("manual:admin:%d:%s", input.ActorAdminID, time.Now().UTC().Format("20060102T150405.000000Z"))
 	}
 	planCode := strings.TrimSpace(input.PlanCode)
 	if planCode == "" {

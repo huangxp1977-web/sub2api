@@ -173,6 +173,53 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
+	t.Run("auto-generates evidence_ref when omitted or blank", func(t *testing.T) {
+		db, mock, err := sqlmock.New()
+		require.NoError(t, err)
+		defer func() { _ = db.Close() }()
+		userRepo := &hostingIsolationUserRepo{user: &User{ID: 7, Status: StatusActive}}
+		svc := &adminServiceImpl{
+			userRepo:       userRepo,
+			hostingRuntime: hosting.NewRuntime(db),
+			primaryDB:      db,
+		}
+
+		eff := time.Date(2026, 1, 31, 2, 0, 0, 0, hosting.BeijingLocation)
+		wantEffUTC := eff.UTC()
+		wantExpUTC := time.Date(2026, 2, 28, 2, 0, 0, 0, hosting.BeijingLocation).UTC()
+
+		mock.ExpectBegin()
+		mock.ExpectQuery(regexp.QuoteMeta(`SELECT id FROM public.users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`)).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(7)))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 ORDER BY ordinal, card_id`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id", "user_id", "ordinal", "plan_code", "effective_at", "expires_at", "evidence_ref", "is_current", "bound_account_id"}))
+		mock.ExpectQuery(`(?s)SELECT DISTINCT a\.id,.*FROM public\.groups g.*a\.platform\s*=\s*'anthropic'`).
+			WithArgs(int64(7)).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).AddRow(int64(503), "auto@example.com"))
+		mock.ExpectQuery(`SELECT card_id, user_id, ordinal, plan_code, effective_at, expires_at, evidence_ref, is_current, bound_account_id FROM hosting\.card WHERE user_id=\$1 AND ordinal=\$2`).
+			WithArgs(int64(7), 1).
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery(`INSERT INTO hosting\.card`).
+			WithArgs(int64(7), 1, "pro", wantEffUTC, &wantExpUTC, sqlmock.AnyArg(), int64(503)).
+			WillReturnRows(sqlmock.NewRows([]string{"card_id"}).AddRow(int64(14)))
+		mock.ExpectCommit()
+
+		card, err := svc.IssueHostingCard(context.Background(), IssueHostingCardInput{
+			UserID:       7,
+			EffectiveAt:  eff,
+			EvidenceRef:  "   ",
+			PlanCode:     "pro",
+			SetCurrent:   false,
+			ActorAdminID: 42,
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(14), card.CardID)
+		require.Regexp(t, `^manual:admin:42:\d{8}T\d{6}\.\d{6}Z$`, card.EvidenceRef)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
 	t.Run("validation rejects invalid inputs before touching DB", func(t *testing.T) {
 		db, mock, err := sqlmock.New()
 		require.NoError(t, err)
@@ -184,9 +231,6 @@ func TestAdminHosting_IssueCard_CalculatesBeijingCalendarMonthAndOrdinal(t *test
 		require.Equal(t, 400, infraerrors.Code(err))
 
 		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{UserID: 7, EvidenceRef: "ev"})
-		require.Equal(t, 400, infraerrors.Code(err))
-
-		_, err = svc.IssueHostingCard(context.Background(), IssueHostingCardInput{UserID: 7, EffectiveAt: now, EvidenceRef: "   "})
 		require.Equal(t, 400, infraerrors.Code(err))
 
 		require.NoError(t, mock.ExpectationsWereMet())

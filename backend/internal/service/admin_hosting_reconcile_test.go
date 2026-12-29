@@ -3,7 +3,10 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,26 +71,25 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 		WillReturnRows(sqlmock.NewRows([]string{"id", "email"}).
 			AddRow(int64(501), "c104@example.com").
 			AddRow(int64(502), "c105@example.com"))
-	for _, cid := range []int64{104, 105} {
+	for cardIdx, cid := range []int64{104, 105} {
 		mock.ExpectQuery(`(?s)SELECT COUNT\(\*\) FILTER \(WHERE w\.card_id=\$1::bigint AND w\.assigned\)`).
 			WithArgs(cid, int64(19), eff, exp).
 			WillReturnRows(sqlmock.NewRows([]string{"reqs", "used", "complete"}).AddRow(int64(3), 1.25, true))
-		for _, kind := range []hosting.WindowKind{hosting.Window5h, hosting.Window7d} {
+		for kindIdx, kind := range []hosting.WindowKind{hosting.Window5h, hosting.Window7d} {
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3 AND ends_at>\$3`).
 				WithArgs(cid, string(kind), sqlmock.AnyArg()).
 				WillReturnRows(emptyWin())
 			mock.ExpectQuery(`FROM hosting\.card_window\s+WHERE card_id=\$1 AND window_kind=\$2 AND starts_at<=\$3`).
 				WithArgs(cid, string(kind), sqlmock.AnyArg()).
 				WillReturnRows(emptyWin())
-			mock.ExpectQuery(`(?s)SELECT \$1::bigint IS NOT NULL AND EXISTS \(.*NOT w\.assigned`).
-				WithArgs(cid, int64(19), eff, exp).
-				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
 			mock.ExpectQuery(`(?s)SELECT EXISTS \(.*cw\.window_kind=\$5`).
 				WithArgs(cid, int64(19), eff, exp, string(kind)).
 				WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
-			mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
-				WithArgs("hosting_quota_policy_v1").
-				WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			if cardIdx == 0 && kindIdx == 0 {
+				mock.ExpectQuery(`SELECT value FROM public\.settings WHERE key=\$1`).
+					WithArgs("hosting_quota_policy_v1").
+					WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow(string(policyRaw)))
+			}
 		}
 	}
 	mock.ExpectCommit()
@@ -374,5 +376,117 @@ func TestAdminService_ListHostingOverview_EscapesILikeAndGuardsHugePageOverflow(
 		require.Equal(t, int64(5), page.Total)
 		require.Empty(t, page.Items)
 		require.NoError(t, mock.ExpectationsWereMet())
+	})
+}
+
+func TestPopulateHostingOverviewCards_BoundedConcurrencyAndErrorCancel(t *testing.T) {
+	t.Run("runs_concurrently_with_bounded_workers_preserves_order_and_skips_zero_cards", func(t *testing.T) {
+		items := make([]HostingOverviewItem, 10)
+		for i := range items {
+			uid := int64(i + 1)
+			cardCount := 1
+			if i == 3 || i == 7 {
+				cardCount = 0
+			}
+			curID := uid * 100
+			curOrd := 1
+			now := time.Now().UTC()
+			items[i] = HostingOverviewItem{
+				UserID:               uid,
+				CardCount:            cardCount,
+				CurrentCardID:        &curID,
+				CurrentCardOrdinal:   &curOrd,
+				CurrentCardExpiresAt: &now,
+				Cards:                []hosting.PortalCard{},
+			}
+		}
+
+		var inFlight int64
+		var maxInFlight int64
+		var calledCount int64
+		err := populateHostingOverviewCards(context.Background(), items, func(_ context.Context, userID int64) ([]hosting.PortalCard, error) {
+			atomic.AddInt64(&calledCount, 1)
+			cur := atomic.AddInt64(&inFlight, 1)
+			for {
+				prev := atomic.LoadInt64(&maxInFlight)
+				if cur <= prev || atomic.CompareAndSwapInt64(&maxInFlight, prev, cur) {
+					break
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+			atomic.AddInt64(&inFlight, -1)
+
+			if userID == 5 {
+				// Simulate all cards hidden after active account check.
+				return []hosting.PortalCard{}, nil
+			}
+			return []hosting.PortalCard{{ID: fmt.Sprintf("card-%d", userID), Ordinal: int(userID)}}, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(8), atomic.LoadInt64(&calledCount))
+		require.GreaterOrEqual(t, atomic.LoadInt64(&maxInFlight), int64(2))
+		require.LessOrEqual(t, atomic.LoadInt64(&maxInFlight), int64(maxHostingOverviewCardWorkers))
+
+		for i, it := range items {
+			uid := int64(i + 1)
+			require.Equal(t, uid, it.UserID)
+			if i == 3 || i == 7 {
+				require.Equal(t, 0, it.CardCount)
+				require.Empty(t, it.Cards)
+				continue
+			}
+			if uid == 5 {
+				require.Equal(t, 0, it.CardCount)
+				require.Empty(t, it.Cards)
+				require.Nil(t, it.CurrentCardID)
+				require.Nil(t, it.CurrentCardOrdinal)
+				require.Nil(t, it.CurrentCardExpiresAt)
+				continue
+			}
+			require.Equal(t, 1, it.CardCount)
+			require.Len(t, it.Cards, 1)
+			require.Equal(t, fmt.Sprintf("card-%d", uid), it.Cards[0].ID)
+		}
+	})
+
+	t.Run("cancels_remaining_workers_and_returns_first_error", func(t *testing.T) {
+		items := make([]HostingOverviewItem, 12)
+		for i := range items {
+			items[i] = HostingOverviewItem{UserID: int64(i + 1), CardCount: 1, Cards: []hosting.PortalCard{}}
+		}
+		boom := errors.New("db timeout")
+		var sawCancel int64
+		err := populateHostingOverviewCards(context.Background(), items, func(ctx context.Context, userID int64) ([]hosting.PortalCard, error) {
+			if userID == 2 {
+				return nil, boom
+			}
+			select {
+			case <-ctx.Done():
+				atomic.AddInt64(&sawCancel, 1)
+				return nil, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+				return []hosting.PortalCard{{ID: fmt.Sprintf("card-%d", userID)}}, nil
+			}
+		})
+		require.Error(t, err)
+		require.ErrorIs(t, err, boom)
+		require.GreaterOrEqual(t, atomic.LoadInt64(&sawCancel), int64(1))
+	})
+
+	t.Run("returns_parent_context_error_when_canceled_before_reading", func(t *testing.T) {
+		items := make([]HostingOverviewItem, 4)
+		for i := range items {
+			items[i] = HostingOverviewItem{UserID: int64(i + 1), CardCount: 1, Cards: []hosting.PortalCard{}}
+		}
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var calls int64
+		err := populateHostingOverviewCards(canceledCtx, items, func(_ context.Context, _ int64) ([]hosting.PortalCard, error) {
+			atomic.AddInt64(&calls, 1)
+			return []hosting.PortalCard{}, nil
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, int64(0), atomic.LoadInt64(&calls))
 	})
 }

@@ -165,6 +165,17 @@ func TestHostingHandler_IssueCard(t *testing.T) {
 	require.Equal(t, int64(12), resp.Data.CardID)
 	require.True(t, resp.Data.IsCurrent)
 
+	// Omitting evidence_ref is allowed; service auto-generates an audit reference.
+	stub.lastIssueInput = nil
+	noEvReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/hosting/cards", bytes.NewBufferString(`{"user_id":7,"effective_at":"2026-01-31T02:00:00+08:00","plan_code":"pro","set_current":true}`))
+	noEvReq.Header.Set("Content-Type", "application/json")
+	noEvRec := httptest.NewRecorder()
+	r.ServeHTTP(noEvRec, noEvReq)
+	require.Equal(t, http.StatusOK, noEvRec.Code, noEvRec.Body.String())
+	require.NotNil(t, stub.lastIssueInput)
+	require.Equal(t, "", stub.lastIssueInput.EvidenceRef)
+	require.Equal(t, "pro", stub.lastIssueInput.PlanCode)
+
 	// Invalid request body returns 400.
 	badReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/hosting/cards", bytes.NewBufferString(`{"user_id":7}`))
 	badReq.Header.Set("Content-Type", "application/json")
