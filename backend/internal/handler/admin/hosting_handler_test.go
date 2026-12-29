@@ -19,36 +19,36 @@ import (
 type hostingHandlerAdminStub struct {
 	*stubAdminService
 
-	lastIssueInput     *service.IssueHostingCardInput
-	issueCardResp      *hosting.Card
-	issueCardErr       error
-	listCardsUserID    int64
-	listCardsResp      []hosting.CardState
-	listCardsErr       error
-	lastPolicyInput    *service.PublishHostingPolicyInput
-	policyResp         *hosting.PolicyVersion
-	policyErr          error
-	listPoliciesResp   []hosting.PolicyVersion
-	listPoliciesErr    error
-	lastResolveInput   *service.ResolveHostingAttributionInput
-	resolveResp        *service.ResolveHostingAttributionResult
-	resolveErr         error
-	lastConvertGID     int64
-	lastConvertInput   *service.ConvertGroupToHostingInput
-	convertResp        *service.ConvertGroupToHostingResult
-	convertErr         error
+	lastIssueInput             *service.IssueHostingCardInput
+	issueCardResp              *hosting.Card
+	issueCardErr               error
+	listCardsUserID            int64
+	listCardsResp              []hosting.CardState
+	listCardsErr               error
+	lastPolicyInput            *service.PublishHostingPolicyInput
+	policyResp                 *hosting.PolicyVersion
+	policyErr                  error
+	listPoliciesResp           []hosting.PolicyVersion
+	listPoliciesErr            error
+	lastResolveInput           *service.ResolveHostingAttributionInput
+	resolveResp                *service.ResolveHostingAttributionResult
+	resolveErr                 error
+	lastConvertGID             int64
+	lastConvertInput           *service.ConvertGroupToHostingInput
+	convertResp                *service.ConvertGroupToHostingResult
+	convertErr                 error
 	lastOverviewPage           int
 	lastOverviewSize           int
 	lastOverviewSearch         string
 	lastOverviewIncludeExpired bool
-	overviewResp       *service.HostingOverviewPage
-	overviewErr        error
-	lastDetailUserID   int64
-	detailResp         *service.HostingUserDetail
-	detailErr          error
-	lastCalibInput     *hosting.CalibrationInput
-	calibResp          []hosting.CalibrationRecommendation
-	calibErr           error
+	overviewResp               *service.HostingOverviewPage
+	overviewErr                error
+	lastDetailUserID           int64
+	detailResp                 *service.HostingUserDetail
+	detailErr                  error
+	lastCalibInput             *hosting.CalibrationInput
+	calibResp                  []hosting.CalibrationRecommendation
+	calibErr                   error
 }
 
 func (s *hostingHandlerAdminStub) IssueHostingCard(_ context.Context, input service.IssueHostingCardInput) (*hosting.Card, error) {
