@@ -28,7 +28,7 @@ func NewHostingHandler(adminService service.AdminService) *HostingHandler {
 type issueHostingCardRequest struct {
 	UserID         int64     `json:"user_id" binding:"required,gt=0"`
 	EffectiveAt    time.Time `json:"effective_at" binding:"required"`
-	EvidenceRef    string    `json:"evidence_ref" binding:"required"`
+	EvidenceRef    string    `json:"evidence_ref"`
 	PlanCode       string    `json:"plan_code"`
 	SetCurrent     bool      `json:"set_current"`
 	BoundAccountID *int64    `json:"bound_account_id"`
@@ -56,10 +56,6 @@ func (h *HostingHandler) IssueCard(c *gin.Context) {
 	var req issueHostingCardRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
-		return
-	}
-	if strings.TrimSpace(req.EvidenceRef) == "" {
-		response.BadRequest(c, "evidence_ref is required")
 		return
 	}
 	card, err := h.adminService.IssueHostingCard(c.Request.Context(), service.IssueHostingCardInput{
