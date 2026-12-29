@@ -34,7 +34,7 @@ func TestAdminService_ListHostingOverview_ReturnsTenantsWithGroupAllowedCardsPen
 	}})
 	require.NoError(t, err)
 
-	mock.ExpectQuery(`(?s)\$1 = ''\s+AND NOT \$3\s+AND EXISTS \(.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
+	mock.ExpectQuery(`(?s)NOT \$3\s+AND EXISTS \(.*c\.expires_at IS NOT NULL AND c\.expires_at > NOW\(\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
 		WithArgs("", "%%", false).
 		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
@@ -133,12 +133,12 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 		svc.SetPrimaryDB(db)
 		svc.SetHostingRuntime(hosting.NewRuntime(db))
 
-		mock.ExpectQuery(`(?s)\(\$1 <> '' OR \$3\).*EXISTS \(SELECT 1 FROM hosting\.card c WHERE c\.user_id = u\.id\).*ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
-			WithArgs("expired@example.com", "%expired@example.com%", false).
+		mock.ExpectQuery(`(?s)\$3\s+AND \(\s+EXISTS \(SELECT 1 FROM hosting\.card c WHERE c\.user_id = u\.id\).*ILIKE \$2 ESCAPE '\\'.*SELECT COUNT\(\*\) FROM hosting_tenants`).
+			WithArgs("expired@example.com", "%expired@example.com%", true).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 
 		mock.ExpectQuery(`(?s)WITH hosting_tenants AS`).
-			WithArgs("expired@example.com", "%expired@example.com%", false, 20, int64(0)).
+			WithArgs("expired@example.com", "%expired@example.com%", true, 20, int64(0)).
 			WillReturnRows(sqlmock.NewRows([]string{
 				"user_id", "user_email", "group_id", "group_name", "group_status",
 				"portal_key_hidden", "user_allowed", "card_count", "current_card_id",
@@ -152,7 +152,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 			))
 
 		// CardCount == 0 so ReadUserPortalCards must NOT be called.
-		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "expired@example.com", false)
+		page, err := svc.ListHostingOverview(context.Background(), 1, 20, "expired@example.com", true)
 		require.NoError(t, err)
 		require.Equal(t, int64(1), page.Total)
 		require.Len(t, page.Items, 1)
@@ -174,7 +174,7 @@ func TestAdminService_ListHostingOverview_SearchIncludesExpiredTenantWithZeroAct
 		svc.SetPrimaryDB(db)
 		svc.SetHostingRuntime(hosting.NewRuntime(db))
 
-		mock.ExpectQuery(`(?s)\(\$1 <> '' OR \$3\).*SELECT COUNT\(\*\) FROM hosting_tenants`).
+		mock.ExpectQuery(`(?s)\$3\s+AND.*SELECT COUNT\(\*\) FROM hosting_tenants`).
 			WithArgs("", "%%", true).
 			WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(int64(1)))
 

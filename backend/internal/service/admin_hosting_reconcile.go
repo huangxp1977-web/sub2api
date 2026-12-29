@@ -82,8 +82,7 @@ WITH hosting_tenants AS (
 	WHERE u.deleted_at IS NULL
 		AND (
 			(
-				$1 = ''
-				AND NOT $3
+				NOT $3
 				AND EXISTS (
 					SELECT 1 FROM hosting.card c
 					WHERE c.user_id = u.id
@@ -93,7 +92,7 @@ WITH hosting_tenants AS (
 				)
 			)
 			OR (
-				($1 <> '' OR $3)
+				$3
 				AND (
 					EXISTS (SELECT 1 FROM hosting.card c WHERE c.user_id = u.id)
 					OR EXISTS (
@@ -105,9 +104,9 @@ WITH hosting_tenants AS (
 							AND g.deleted_at IS NULL
 					)
 				)
-				AND ($1 = '' OR u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 			)
 		)
+		AND ($1 = '' OR u.email ILIKE $2 ESCAPE '\' OR CAST(u.id AS TEXT) = $1)
 )`
 
 var hostingLikeReplacer = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
